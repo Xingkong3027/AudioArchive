@@ -1,0 +1,124 @@
+from pathlib import Path
+from dataclasses import dataclass, asdict, field
+import json
+import os
+from .storage import atomic_json
+
+
+@dataclass
+class Settings:
+    source: str
+    backup_root: str
+    scan_ms: int = 3000
+    auto_session: bool = True
+    backup_auto_start: bool = True
+    backup_layout: str = 'time'
+    restore_enabled: bool = True
+    restore_count: int = 10
+    api_info: bool = True
+    api_cover: bool = True
+    auto_update_info: bool = True
+    auto_update_cover: bool = True
+    proxy_mode: str = 'system'
+    proxy_type: str = 'http'
+    proxy_host: str = ''
+    proxy_port: int = 8080
+    proxy_user: str = ''
+    proxy_password: str = ''
+    update_folder: bool = False
+    update_filenames: bool = False
+    update_metadata: bool = False
+    update_icon: bool = True
+    play_mode: str = "stop"
+    volume: int = 70
+    width: int = 1100
+    height: int = 760
+    source_visible: bool = True
+    list_waveforms: bool = True
+    audio_cache_mb: int = 2048
+    waveform_loading: str = 'visible'
+    cover_loading: str = 'visible'
+    memory_playback: bool = False
+    memory_limit_mb: int = 512
+    experience_enabled: bool = True
+    experience_visible: bool = False
+    experience_language: str = ""
+    experience_auto_retry: bool = True
+    experience_retry_seconds: int = 15
+    experience_cache_hours: int = 24
+    ui_language: str = "auto"
+    auto_scroll: bool = True
+    register_smtc: bool = True
+    history_days: int = 7
+    residual_enabled: bool = True
+    residual_auto: bool = False
+    hide_sidecars: bool = False
+    filename_mode: str = 'game_number_title'
+    metadata_enabled: bool = False
+    metadata_fields: dict = field(default_factory=dict)
+    comment_parts: list = field(default_factory=lambda: ['description'])
+    roblox_logs: str = str(Path(os.environ.get("LOCALAPPDATA", "")) / "Roblox" / "logs")
+
+    @classmethod
+    def defaults(cls, documents):
+        return cls(str(Path(os.environ.get("TEMP", "")) / "Roblox" / "sounds"),
+                   str(Path(documents) / "RobloxSoundsBackups"))
+
+    @classmethod
+    def load(cls, profile, documents):
+        defaults = cls.defaults(documents)
+        path = Path(profile) / "settings.json"
+        if path.exists():
+            try:
+                data = json.loads(path.read_text(encoding="utf-8"))
+                if not isinstance(data, dict):
+                    return defaults
+                for key, value in data.items():
+                    if hasattr(defaults, key) and type(value) is type(getattr(defaults, key)):
+                        setattr(defaults, key, value)
+            except (OSError, ValueError):
+                pass
+        if defaults.backup_layout not in ('time', 'experience'):
+            defaults.backup_layout = 'time'
+        if defaults.backup_layout == 'experience' and not defaults.experience_enabled:
+            defaults.backup_layout = 'time'
+        defaults.restore_count = max(1, min(100, defaults.restore_count))
+        defaults.proxy_port = max(1, min(65535, defaults.proxy_port))
+        if defaults.proxy_mode not in ('system', 'none', 'manual'):
+            defaults.proxy_mode = 'system'
+        if defaults.proxy_type not in ('http', 'socks5'):
+            defaults.proxy_type = 'http'
+        from .secrets import unprotect
+        defaults.proxy_password = unprotect(defaults.proxy_password)
+        defaults.scan_ms = max(500, min(30000, defaults.scan_ms))
+        defaults.volume = max(0, min(100, defaults.volume))
+        defaults.audio_cache_mb = max(256, min(32768, defaults.audio_cache_mb))
+        defaults.memory_limit_mb = max(64, min(4096, defaults.memory_limit_mb))
+        for key in ('waveform_loading', 'cover_loading'):
+            if getattr(defaults, key) not in ('visible', 'all'):
+                setattr(defaults, key, 'visible')
+        defaults.experience_retry_seconds = max(5, min(3600, defaults.experience_retry_seconds))
+        defaults.experience_cache_hours = max(1, min(720, defaults.experience_cache_hours))
+        if defaults.history_days not in (0, 7, 15, 30):
+            defaults.history_days = 7
+        if defaults.filename_mode not in ('date_title', 'date_game_title', 'game_number_title', 'number_title', 'number_game_title'):
+            defaults.filename_mode = 'game_number_title'
+        defaults.metadata_fields = {k: v for k, v in defaults.metadata_fields.items()
+                                    if k in ('album', 'title', 'artist', 'date', 'comment', 'cover')
+                                    and (v in ('fill', 'replace') or (k == 'comment' and v == 'append'))}
+        defaults.comment_parts = [k for k in ('name', 'universe_id', 'place_id', 'server_id', 'description')
+                                  if k in defaults.comment_parts]
+        if defaults.ui_language not in ('auto', 'zh-CN', 'en'):
+            defaults.ui_language = 'auto'
+        from .experience import LANGUAGES
+        if defaults.experience_language not in {value for _, value in LANGUAGES}:
+            defaults.experience_language = ""
+        if defaults.play_mode not in ("stop", "list", "one", "all", "group_loop", "group_list"):
+            defaults.play_mode = "stop"
+        return defaults
+
+    def save(self, profile):
+        from .secrets import protect
+        data = asdict(self)
+        data['proxy_password'] = protect(self.proxy_password)
+        atomic_json(Path(profile) / "settings.json", data)
