@@ -4,3 +4,13 @@ __pycache__/
 *.pyc
 build/
 dist/
+
+# Local profiles, audio backups and build outputs
+.env
+.env.*
+!.env.example
+AudioArchiveDemo/
+RobloxSoundsBackups/
+历史版本源码/
+settings.json
+*.log
