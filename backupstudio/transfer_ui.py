@@ -54,6 +54,8 @@ class TransferActions:
         return store
 
     def export_detailed(self, all_files=False, *, group_id=None):
+        if self.is_shared_view():
+            return self.shared_transfer(all_files, False)
         if self.export_task or getattr(self, 'export_pending', False) or self.metadata_job:
             self.notify_error(tr('请等待当前另存为或元数据任务结束。')); return
         records = self.transfer_records(all_files, group_id=group_id)
@@ -72,6 +74,8 @@ class TransferActions:
         self.begin_export(folder, sid, snapshots, records, destination, options)
 
     def export_files(self, all_files=False, *, group_id=None):
+        if self.is_shared_view():
+            return self.shared_transfer(all_files, False)
         if self.export_task or getattr(self, 'export_pending', False) or self.metadata_job:
             self.notify_error(tr('请等待当前另存为或元数据任务结束。')); return
         records = self.transfer_records(all_files, group_id=group_id)

@@ -22,6 +22,14 @@ The monitor backs up files actually present in the configured source folder. It 
 
 Audio backups, settings, and logs stay on your machine. Experience lookups may send public Place or Universe IDs to Roblox services. Settings and logs are normally under `%LOCALAPPDATA%\StarSky\AudioArchive`. Session indexes and artwork are stored in the backup folders. Please redact IDs, local paths, and personal data before sharing logs.
 
+## Shared Audio Library
+
+Select **Shared Audio Library (cross-experience deduplication)** under **Settings → Backup → Backup directory mode** and enable local experience detection. In the backup root, `All/Audio` stores SHA-256-named originals, `All/index.json` stores experience links, visits, display names, playlists and blocklists, and `All/Experiences` stores experience details and artwork.
+
+Open **History** to browse All Audio, a single experience, or one visit. All Audio can show hash names with embedded artwork, or use the naming context of each file’s first or latest experience. Embedded artwork takes priority, with the experience artwork and the default audio icon as fallbacks. The library-wide date is the first backup date, while experience views use that experience’s date. Files can belong to multiple playlists. Keys 1–9 and 0 assign tracks without switching views. Choose which playlist number supplies the row color in Settings. The playlist playback modes stay in the selected playlist. The full-library modes play playlists in numerical order, place tracks in their earliest playlist, and play unassigned tracks last.
+
+Use **Tools → Import experience archives to the shared library** to merge verified originals and keep existing archives. A previously retagged file is imported only if its original bytes can be recovered and verified against the source hash. Import also searches time-based archives and supports progress and cancellation. Copy and export each remember their own naming and tagging options. Use **Settings → Shared library copy and export** to reuse them without opening the options dialog. Read and copy the full paths, reasons, and hashes of skipped files under **Tools → View last import failures**. Removing a file from an experience unlinks it. Library-wide deletion moves the original into `All/Quarantine` and removes its links. Either operation can add a scoped blocklist entry.
+
 ## Run and build from source
 
 Use 64-bit Python 3.14 on Windows to match the published build. In PowerShell, from the repository root:

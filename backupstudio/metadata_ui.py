@@ -2,7 +2,7 @@
 from dataclasses import replace
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QFormLayout, QLabel, QCheckBox,
-    QComboBox, QDialog, QTabWidget, QScrollArea, QPushButton, QLineEdit, QFileDialog, QDialogButtonBox)
+    QComboBox, QDialog, QTabWidget, QScrollArea, QPushButton, QLineEdit, QFileDialog, QDialogButtonBox, QProgressBar)
 from .i18n import tr, current_language
 from .naming import NAMING_MODES, prepared_record, requested_name
 
@@ -223,14 +223,30 @@ class JobDialog(QDialog):
         self.setWindowTitle(title); self.resize(470, 180)
         self.running, self.cancel_action = True, cancel
         layout = QVBoxLayout(self)
-        self.status = QLabel(tr('已处理 {0} / {1}', 0, count)); self.status.setWordWrap(True)
+        self.status = QLabel(tr('已处理 {0} / {1}', 0, count) if count else tr('正在查找原始音频…'))
+        self.status.setWordWrap(True)
         layout.addWidget(self.status, 1)
+        self.bar = QProgressBar()
+        self.bar.setRange(0, count)
+        self.bar.setValue(0)
+        layout.addWidget(self.bar)
         self.button = QPushButton(tr('取消'))
         self.button.clicked.connect(self.stop)
         layout.addWidget(self.button)
 
     def progress(self, value):
-        self.status.setText(tr('已处理 {0} / {1}', *value))
+        if not self.running or not self.button.isEnabled():
+            return
+        current, total, *context = value
+        self.bar.setRange(0, total)
+        self.bar.setValue(current)
+        if total:
+            text = tr('已处理 {0} / {1}', current, total)
+            if context and context[0]:
+                text += '\n' + context[0]
+        else:
+            text = tr('正在查找原始音频…')
+        self.status.setText(text)
 
     def stop(self):
         if self.running:
@@ -241,6 +257,7 @@ class JobDialog(QDialog):
 
     def finish(self, message):
         self.running = False; self.status.setText(message)
+        self.bar.hide()
         self.button.setEnabled(True); self.button.setText(tr('关闭'))
         if not self.isVisible():
             self.deleteLater()

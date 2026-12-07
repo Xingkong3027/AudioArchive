@@ -120,9 +120,24 @@ def check_version28(app, wait, root, report):
         window.start_scan(); app.processEvents(); assert not window.io_task
         assert original == window.engine.store.path.read_bytes()
         assert not window.last_error, window.last_error
+
+        # A new cache filename with the same content must show the blacklist status.
+        from .deletion import RULES
+        live = window.engine.store
+        saved = live.records[0]
+        atomic_json(live.folder / RULES, dict(version=1, session_id=live.session_id, removed={},
+                                             blacklist={saved.source_sha256: dict(filename=saved.filename)}))
+        renamed_cache = source / 'RBX-blacklisted-with-new-name'
+        shutil.copyfile(asset, renamed_cache)
+        window.engine.stable_seconds = 0
+        window.engine.scan()
+        result = window.engine.scan()
+        blocked = next(row for row in result['sources'] if row['name'] == renamed_cache.name)
+        assert blocked['state'] == '黑名单' and not blocked.get('backup_path')
+        assert len(live.records) == 1 and renamed_cache.is_file()
     finally:
         window.close(); wait(lambda: not window.isVisible()); configure_language('zh-CN')
     return ['experience content dedup and one-record GUI', 'time and experience history filters',
             'compact bilingual collection preferences', 'system/no-proxy/manual SOCKS5 manager configuration',
             'serialized manual folder and audio name update with committed paths', 'history restore dialog and actual rollback',
-            'experience 820x600 layout and paused source silence']
+            'experience 820x600 layout and paused source silence', 'experience source blacklist label and same-content blocking']

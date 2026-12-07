@@ -1,7 +1,7 @@
 from __future__ import annotations
 from .i18n import tr
 
-from collections import deque
+from collections import defaultdict, deque
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import asdict, replace
 from pathlib import Path
@@ -27,6 +27,7 @@ from . import __version__
 from .storage import SessionStore, copy_export, atomic_json
 from .catalog import BackupEngine, browse_session, list_sessions, rebuild_index, verify_session, cover_bytes
 from .audio import AudioPlayer, waveform
+from .audio_details import AudioDetailsActions
 from .platforms import copy_files, flush_clipboard, open_external, reveal_file
 from .widgets import FileModel, FileFilter, FileTable, SourceTable, RowWaveDelegate, Waveform, duration_text, size_text, decode_cover
 from .experience import ExperienceArchive, LANGUAGES, SIDECARS, read_experience, repair_folder_icon
@@ -53,6 +54,9 @@ from .memory_audio import MemoryAudioCache
 from .manual_naming import ManualNamingActions
 from .diagnostics import inspect_tasks
 from .library_updates import automatic_updates
+from .shared import SharedLibrary
+from .shared_ui import SharedActions
+from .shared_transfer_ui import SharedTransferPreferences
 
 
 class Task(QThread):
@@ -133,8 +137,20 @@ class SettingsDialog(QDialog):
         self.backup_layout = QComboBox()
         self.backup_layout.addItem(tr('按备份时间分类（默认）'), 'time')
         self.backup_layout.addItem(tr('按体验分类并去重'), 'experience')
+        self.backup_layout.addItem(tr('共享音频库（跨体验去重）'), 'shared')
         self.backup_layout.setCurrentIndex(max(0, self.backup_layout.findData(settings.backup_layout)))
-        form.addRow(tr('备份目录样式'), self.backup_layout)
+        form.addRow(tr('备份目录模式'), self.backup_layout)
+        self.shared_appearance = QComboBox()
+        for label, value in (('文件哈希 · 原封面', 'hash'), ('首次备份体验 · 名称与封面', 'first'),
+                             ('最近发现体验 · 名称与封面', 'last')):
+            self.shared_appearance.addItem(tr(label), value)
+        self.shared_appearance.setCurrentIndex(max(0, self.shared_appearance.findData(settings.shared_appearance)))
+        form.addRow(tr('所有音频显示方式'), self.shared_appearance)
+        self.shared_playlist_priority = QComboBox()
+        for title, value in (('编号越小越优先', 'small'), ('编号越大越优先', 'large')):
+            self.shared_playlist_priority.addItem(tr(title), value)
+        self.shared_playlist_priority.setCurrentIndex(max(0, self.shared_playlist_priority.findData(settings.shared_playlist_color_priority)))
+        form.addRow(tr('歌单颜色优先级'), self.shared_playlist_priority)
         self.layout_hint = QLabel(tr('切换只影响之后的备份；体验分类需要开启本地体验检测。'))
         self.layout_hint.setWordWrap(True); form.addRow(self.layout_hint)
         self.restore_enabled = QCheckBox(tr('为体验库创建回退版本'))
@@ -336,6 +352,27 @@ class SettingsDialog(QDialog):
         comment_hint.setWordWrap(True)
         tags_form.addRow(comment_hint)
         pages.addTab(tags, tr('元数据'))
+        transfer_page = QTabWidget()
+        self.shared_copy_preferences = SharedTransferPreferences(settings, True)
+        self.shared_export_preferences = SharedTransferPreferences(settings, False)
+        transfer_page.addTab(self.shared_copy_preferences, tr('复制'))
+        transfer_page.addTab(self.shared_export_preferences, tr('导出'))
+        shared_transfer_tab = pages.addTab(transfer_page, tr('共享库复制与导出'))
+        restricted_tabs = [pages.indexOf(page) for page in (files, cleanup, tags)]
+        def layout_changed():
+            shared = self.backup_layout.currentData() == 'shared'
+            form.setRowVisible(self.shared_appearance, shared)
+            form.setRowVisible(self.shared_playlist_priority, shared)
+            pages.setTabVisible(shared_transfer_tab, shared)
+            for widget in (self.restore_enabled, self.restore_count, restore_hint):
+                form.setRowVisible(widget, not shared)
+            for index in restricted_tabs:
+                pages.setTabVisible(index, not shared)
+            for widget in (self.update_auto, *self.update_boxes.values(), self.update_icon, update_hint):
+                exp_form.setRowVisible(widget, not shared)
+            self.layout_hint.setText(tr('共享库按内容去重。原件保留原标签，导出与复制时可为副本设置名称和元数据。')
+                                     if shared else tr('切换只影响之后的备份；体验分类需要开启本地体验检测。'))
+        self.backup_layout.currentIndexChanged.connect(layout_changed)
         # Scroll each page independently, keeping the dialog usable on small screens.
         for i in range(pages.count()):
             page, label = pages.widget(i), pages.tabText(i)
@@ -347,6 +384,7 @@ class SettingsDialog(QDialog):
             area.setStyleSheet('QScrollArea, QWidget#settingsPage {background:#111b28;}')
             area.setWidget(page)
             pages.insertTab(i, area, label)
+        layout_changed()
         layout.addWidget(pages)
         hint = QLabel(tr('文件会先等待写入稳定。浏览历史会话时，实时备份继续进行。\n每个会话在音频旁保存 index.json；暂停时停止自动检测与处理。'))
         hint.setObjectName("muted")
@@ -360,7 +398,7 @@ class SettingsDialog(QDialog):
         layout.addWidget(buttons)
 
     def accept(self):
-        if self.backup_layout.currentData() == 'experience' and not self.experience_enabled.isChecked():
+        if self.backup_layout.currentData() in ('experience', 'shared') and not self.experience_enabled.isChecked():
             QMessageBox.information(self, tr('需要开启体验检测'), tr('按体验分类需要开启体验栏中的“读取 Roblox 日志并检测体验”。'))
             return
         if self.proxy_mode.currentData() == 'manual' and not self.proxy_host.text().strip():
@@ -392,7 +430,7 @@ class SettingsDialog(QDialog):
             field.setText(path)
 
 
-class MainWindow(GroupActions, ManualNamingActions, DeleteActions, PerformanceActions, LibraryActions, TransferActions, QMainWindow):
+class MainWindow(AudioDetailsActions, SharedActions, GroupActions, ManualNamingActions, DeleteActions, PerformanceActions, LibraryActions, TransferActions, QMainWindow):
     def __init__(self, profile: Path, settings=None, autostart=True):
         super().__init__()
         self.profile = Path(profile)
@@ -409,6 +447,10 @@ class MainWindow(GroupActions, ManualNamingActions, DeleteActions, PerformanceAc
         self.memory_timer.timeout.connect(self.load_memory_audio)
         self.engine.audio_cache = self.audio_cache
         self.history_dialog = None
+        self.shared_history = None
+        self.shared_history_dialog = None
+        self.shared_history_request = 0
+        self.shared_playlist_scope = None
         self.comment_dialogs = []
         self.export_task = None
         self.export_progress = None
@@ -503,9 +545,10 @@ class MainWindow(GroupActions, ManualNamingActions, DeleteActions, PerformanceAc
         engine.library = LibraryManager(engine.root, settings) if settings.backup_layout == 'experience' else None
         if engine.library:
             engine.library.cache_folder = self.profile / 'experience-cache'
+        engine.shared = SharedLibrary(engine.root, settings.shared_appearance) if settings.backup_layout == 'shared' else None
         engine.options = policy(settings)
         engine.customizations = CustomizationQueue(self.profile / ('file-jobs-' + digest + '.json'), engine.root)
-        engine.residual = ResidualMonitor(self.profile / ('residual-' + digest + '.json'), engine.source, engine.root, settings.residual_enabled)
+        engine.residual = ResidualMonitor(self.profile / ('residual-' + digest + '.json'), engine.source, engine.root, settings.residual_enabled and not engine.shared)
 
     def panel(self, heading):
         panel = QFrame()
@@ -572,7 +615,7 @@ class MainWindow(GroupActions, ManualNamingActions, DeleteActions, PerformanceAc
         self.refresh_button.clicked.connect(self.refresh_history)
         row.addWidget(self.refresh_button)
         self.search = QLineEdit()
-        self.search.setPlaceholderText(tr('搜索名称、标题或原文件名'))
+        self.search.setPlaceholderText(tr('搜索名称、原文件名或 SHA-256'))
         self.search.setClearButtonEnabled(True)
         self.search.textChanged.connect(self.apply_filter)
         row.addWidget(self.search, 2)
@@ -594,6 +637,8 @@ class MainWindow(GroupActions, ManualNamingActions, DeleteActions, PerformanceAc
         self.source_table.fit_columns()
         self.source_table.sortByColumn(3, Qt.SortOrder.AscendingOrder)
         self.source_table.clicked.connect(self.source_clicked)
+        self.source_table.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.source_table.customContextMenuRequested.connect(self.source_context_menu)
         source_layout.addWidget(self.source_table, 1)
         self.backup_panel, backup_layout = self.panel(tr('备份音频'))
         heading = backup_layout.takeAt(0).widget()
@@ -606,15 +651,17 @@ class MainWindow(GroupActions, ManualNamingActions, DeleteActions, PerformanceAc
         backup_heading.addWidget(self.residual_button)
         self.add_group_button = QPushButton(tr('添加分组'))
         self.add_group_button.setStyleSheet('QPushButton { padding: 3px 9px; }')
-        self.add_group_button.clicked.connect(self.create_group)
+        self.add_group_button.clicked.connect(lambda: self.edit_shared_playlist() if self.is_shared_view() else self.create_group())
         backup_heading.addWidget(self.add_group_button)
         self.history_more_button = QPushButton('· · ·')
         self.history_more_button.setToolTip(tr('历史会话操作'))
         self.history_more_button.setMaximumWidth(58)
         more_menu = QMenu(self.history_more_button)
-        more_menu.addAction(tr('补充元数据'), self.supplement_history)
-        more_menu.addAction(tr('还原元数据'), lambda: self.restore_metadata(True))
-        more_menu.addAction(tr('重命名所有文件'), self.rename_history)
+        self.legacy_more = [
+            more_menu.addAction(tr('补充元数据'), self.supplement_history),
+            more_menu.addAction(tr('还原元数据'), lambda: self.restore_metadata(True)),
+            more_menu.addAction(tr('重命名所有文件'), self.rename_history),
+        ]
         self.history_more_button.setMenu(more_menu)
         self.history_more_button.hide()
         backup_heading.addWidget(self.history_more_button)
@@ -628,6 +675,14 @@ class MainWindow(GroupActions, ManualNamingActions, DeleteActions, PerformanceAc
         self.last_backup_label.setMinimumWidth(0)
         self.last_backup_label.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Preferred)
         self.last_backup_label.hide(); backup_info.addWidget(self.last_backup_label)
+        self.shared_playlist = QComboBox()
+        self.shared_playlist.setMaximumWidth(170)
+        self.shared_playlist.setToolTip(tr('选择歌单。右键编辑、复制、导出或解散。'))
+        self.shared_playlist.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.shared_playlist.customContextMenuRequested.connect(self.shared_playlist_menu)
+        self.shared_playlist.currentIndexChanged.connect(self.shared_playlist_changed)
+        self.shared_playlist.hide()
+        backup_info.insertWidget(0, self.shared_playlist)
         backup_layout.addLayout(backup_info)
         self.model = FileModel(parent=self)
         self.proxy = FileFilter(self)
@@ -800,6 +855,8 @@ class MainWindow(GroupActions, ManualNamingActions, DeleteActions, PerformanceAc
         self.action(tools, tr('清理未使用的试听缓存'), self.clean_audio_cache)
         self.action(tools, tr('重建索引 / 导入旧版标记'), self.rebuild_current)
         self.action(tools, tr('检查备份完整性'), self.verify_current)
+        self.shared_import_action = self.action(tools, tr('从体验分类库导入到共享库…'), self.import_shared)
+        self.shared_import_details_action = self.action(tools, tr('查看上次迁移失败明细…'), self.show_last_shared_failures)
         tools.addSeparator()
         self.action(tools, tr('清理 Roblox 源缓存…'), self.clean_cache)
         self.action(tools, tr('将隐藏设置应用到已有会话…'), self.apply_hidden_existing)
@@ -1008,14 +1065,22 @@ class MainWindow(GroupActions, ManualNamingActions, DeleteActions, PerformanceAc
                     results.append((key, None, None)); continue
                 except ValueError:
                     cover = b""
-                image = decode_cover(cover, pixels=192 if key == active_key else 84)
+                pixels = 192 if key == active_key else 84
+                image = decode_cover(cover, pixels=pixels)
                 art = image
-                if key == active_key and image.isNull():
+                fallback = row.get('experience_cover') if image.isNull() else None
+                if not row.get('shared') and key == active_key and image.isNull():
+                    fallback = Path(row['path']).with_name('experience.png')
+                if fallback:
                     try:
-                        with Path(row['path']).with_name('experience.png').open('rb') as stream:
+                        with Path(fallback).open('rb') as stream:
                             data = stream.read(8 * 1024 * 1024 + 1)
                         if len(data) <= 8 * 1024 * 1024:
-                            art = decode_cover(data, pixels=192)
+                            artwork = decode_cover(data, pixels=pixels)
+                            if not artwork.isNull():
+                                art = artwork
+                                if row.get('shared'):
+                                    image = artwork
                     except OSError:
                         pass
                 results.append((key, image, art))
@@ -1078,15 +1143,17 @@ class MainWindow(GroupActions, ManualNamingActions, DeleteActions, PerformanceAc
         self.status_label.setText(message[:130])
         self.status_label.setToolTip(message)
 
-    def run_io(self, action, completed, label=tr('正在处理…'), foreground=True):
+    def run_io(self, action, completed, label=tr('正在处理…'), foreground=True, progress=None):
         if self.close_pending:
             return
         if self.io_task:
-            self.io_queue.append((action, completed, label, foreground))
+            self.io_queue.append((action, completed, label, foreground, progress))
             return
         self.status_label.setText(label)
         self.cancel_button.setVisible(foreground)
-        task = Task(action, self)
+        task = Task(action if progress is None else lambda stop: action(stop, task.progress.emit), self)
+        if progress is not None:
+            task.progress.connect(progress)
         task.operation_label = label
         task.started_at = time.monotonic()
         self.io_task = task
@@ -1161,7 +1228,7 @@ class MainWindow(GroupActions, ManualNamingActions, DeleteActions, PerformanceAc
                              and (not entry["data"].get("decoration_error") or self.settings.experience_auto_retry)
                              and entry["store"].folder not in protected and entry.get("decorate_due", 0) <= time.monotonic()
                              for entry in engine.experience.entries.values())
-        if self.settings.experience_enabled and can_rename and pending_rename:
+        if not engine.shared and self.settings.experience_enabled and can_rename and pending_rename:
             self.scan_renaming = True
             self.centralWidget().setEnabled(False)
             self.menuBar().setEnabled(False)
@@ -1201,7 +1268,7 @@ class MainWindow(GroupActions, ManualNamingActions, DeleteActions, PerformanceAc
             else:
                 result = engine.scan(enabled, cancelled)
             # Keep file rewrites away from independent readers of history/cover files.
-            if can_rename and not log_only:
+            if not engine.shared and can_rename and not log_only:
                 changes, messages = engine.customizations.run(engine, cancelled, defer=lambda: self.preview_waiting)
                 result['file_changes'] = changes
                 result['logs'].extend(messages)
@@ -1214,7 +1281,7 @@ class MainWindow(GroupActions, ManualNamingActions, DeleteActions, PerformanceAc
                         self.audio_cache.relocate(old, new)
                         engine.customizations.relocate(old, new)
                         engine.residual.relocate(old, new)
-            if not log_only and self.settings.residual_auto and self.settings.residual_enabled and time.monotonic() >= self.auto_cleanup_due:
+            if not engine.shared and not log_only and self.settings.residual_auto and self.settings.residual_enabled and time.monotonic() >= self.auto_cleanup_due:
                 self.auto_cleanup_due = time.monotonic() + 60
                 if engine.source.resolve() == Path(Settings.defaults(self.documents).source).resolve():
                     moved, messages = engine.residual.clean(cancelled) if engine.residual.candidates() else ([], [])
@@ -1225,10 +1292,10 @@ class MainWindow(GroupActions, ManualNamingActions, DeleteActions, PerformanceAc
                 result["experience_jobs"] = engine.experience.jobs()
             except (OSError, ValueError) as exc:
                 result["logs"].append(tr('体验信息暂未更新：{0}', exc))
-            if not log_only and (refresh_sessions or (result["store"] and result["store"].folder != self.live_folder)):
+            if not engine.shared and not log_only and (refresh_sessions or (result["store"] and result["store"].folder != self.live_folder)):
                 result["sessions"] = list_sessions(engine.root, self.settings.history_days or None)
             return result
-        self.files_mutating = can_rename and not log_only and bool(engine.customizations.entries)
+        self.files_mutating = not engine.shared and can_rename and not log_only and bool(engine.customizations.entries)
         self.scanning = True
         self.run_io(action, self.log_scan_done if log_only else self.scan_done, tr('扫描缓存…'), foreground=False)
 
@@ -1287,13 +1354,14 @@ class MainWindow(GroupActions, ManualNamingActions, DeleteActions, PerformanceAc
         self.source_hint.setToolTip(str(self.engine.source))
         store = result["store"]
         self.live_folder = store.folder if store else None
-        if self.history_folder is None or (store and self.history_folder == store.folder and not self.browse_task):
-            self.display_store(store)
+        if self.shared_history is None and (self.history_folder is None or (store and self.history_folder == store.folder and not self.browse_task)):
+            if not self.engine.shared or store is not self.view_store:
+                self.display_store(store)
         if "sessions" in result:
             self.set_sessions(result["sessions"])
         for message in result["logs"]:
             self.log(message)
-        mode = tr('浏览历史 · 实时备份继续') if self.history_folder and self.monitor_button.isChecked() else tr('备份已暂停') if not self.monitor_button.isChecked() else tr('正在监测新音频')
+        mode = tr('浏览历史 · 实时备份继续') if (self.history_folder or self.shared_history is not None) and self.monitor_button.isChecked() else tr('备份已暂停') if not self.monitor_button.isChecked() else tr('正在监测新音频')
         if result.get("session_pending") and self.monitor_button.isChecked():
             mode = result.get('pending_reason') or tr('正在确认会话 · 确认后自动继续')
         self.status_label.setText(tr('等待源缓存目录出现 · 可在设置中修改路径') if result["waiting"] else mode)
@@ -1308,6 +1376,7 @@ class MainWindow(GroupActions, ManualNamingActions, DeleteActions, PerformanceAc
         self.update_session_label()
 
     def select_session(self, value):
+        self.shared_history = None
         if value:
             value = self.path_aliases.get(str(value), str(value))
         self.history_folder = Path(value) if value else None
@@ -1422,11 +1491,17 @@ class MainWindow(GroupActions, ManualNamingActions, DeleteActions, PerformanceAc
 
     def update_session_label(self):
         text = tr('历史 · {0} / {1}', self.history_folder.parent.name, self.history_folder.name) if self.history_folder else tr('当前会话 · 实时备份')
+        if self.engine.shared:
+            text = (tr('共享库历史 · {0}', self.view_store.scope_name)
+                    if self.shared_history is not None and self.is_shared_view()
+                    else tr('共享音频库 · 实时备份'))
         self.session_label.setText(text)
         self.session_label.setToolTip(text)
-        self.live_button.setVisible(self.history_folder is not None)
+        self.live_button.setVisible(self.history_folder is not None or self.shared_history is not None)
 
     def open_history(self):
+        if self.engine.shared:
+            return self.open_shared_history()
         if self.history_dialog is None:
             self.history_dialog = HistoryDialog(self)
             self.history_dialog.kind.setCurrentIndex(max(0, self.history_dialog.kind.findData(self.settings.backup_layout)))
@@ -1529,7 +1604,7 @@ class MainWindow(GroupActions, ManualNamingActions, DeleteActions, PerformanceAc
 
     def update_live_history(self):
         dialog, store = self.history_dialog, self.engine.store
-        if not dialog or not store:
+        if self.engine.shared or not dialog or not store:
             return
         item = basic_entry(store.folder)
         entry = self.engine.experience.entries.get(store.session_id)
@@ -1595,6 +1670,8 @@ class MainWindow(GroupActions, ManualNamingActions, DeleteActions, PerformanceAc
         self.run_io(action, accept, tr('核验并隔离疑似残留…'))
 
     def apply_hidden_existing(self):
+        if self.engine.shared:
+            return
         if QMessageBox.question(self, tr('辅助文件显示设置'), tr('将当前隐藏设置应用到备份根目录下的已有会话？仅处理程序生成的 JSON、PNG、ICO。')) != QMessageBox.StandardButton.Yes:
             return
         root, hidden = self.engine.root, self.settings.hide_sidecars
@@ -1615,6 +1692,12 @@ class MainWindow(GroupActions, ManualNamingActions, DeleteActions, PerformanceAc
         self.run_io(lambda stop: self.audio_cache.prune(clear=True, cancelled=stop), accept, tr('清理未使用的试听缓存…'))
 
     def refresh_history(self):
+        if self.engine.shared:
+            if self.shared_history is not None or not self.monitor_button.isChecked():
+                self.refresh_shared_view()
+            else:
+                self.start_scan()
+            return
         if self.history_folder:
             self.model.waveforms.clear()
             self.model.covers.clear()
@@ -1647,12 +1730,33 @@ class MainWindow(GroupActions, ManualNamingActions, DeleteActions, PerformanceAc
             if self.memory_task:
                 self.memory_task.requestInterruption()
         rows = []
+        shared = self.is_shared_view()
+        members = defaultdict(list)
+        if shared:
+            priority = -1 if self.settings.shared_playlist_color_priority == 'large' else 1
+            playlists = [(pid, p, False) for pid, p in store.playlists.items()]
+            playlists.extend((pid, p, True) for pid, p in store.global_playlists.items())
+            for pid, playlist, global_scope in sorted(playlists, key=lambda item: (priority * item[1]['number'], item[2], item[0])):
+                name = tr('全局歌单 · {0}', playlist['name']) if global_scope else playlist['name']
+                for digest in playlist['members']:
+                    members[digest].append((None if global_scope else pid, name, playlist['color']))
         if store:
             for record in store.records:
                 row = {key: value for key, value in vars(record).items() if key not in ('options', 'customized', 'comment_state')}
                 row.update(name=record.filename, path=str(store.folder / record.filename), stable_id=(store.session_id, record.id))
+                if shared:
+                    cover, revision = store.cover_paths.get(record.id, ('', 0))
+                    row.update(name=store.display_names[record.id], shared=True,
+                               experience_cover=str(cover), experience_cover_revision=revision,
+                               shared_name_order=store.name_order[record.id], playlists=members[record.id])
                 rows.append(row)
-        self.model.update_rows(rows if self.browse_task else rows + group_rows(store, rows))
+        self.sync_shared_playlists(store if shared else None)
+        self.model.update_rows(rows if self.browse_task or shared else rows + group_rows(store, rows))
+        if shared and self.current_path:
+            playing = next((row for row in rows if row['path'] == self.current_path), None)
+            if playing is not None:
+                self.update_playing_label(playing)
+        self.update_session_label()
         self.sync_play_modes()
         self.sync_performance_scope()
         selection_model = self.table.selectionModel()
@@ -1665,7 +1769,9 @@ class MainWindow(GroupActions, ManualNamingActions, DeleteActions, PerformanceAc
                         restored.select(index, self.proxy.index(index.row(), self.proxy.columnCount() - 1))
             selection_model.select(restored, QItemSelectionModel.SelectionFlag.Select | QItemSelectionModel.SelectionFlag.Rows)
         text = tr('{0} 个音频 · {1}', len(rows), size_text(sum((r['size'] for r in rows))))
-        if store:
+        if shared:
+            text += f" · {store.scope_name}"
+        elif store:
             text += f" · {store.folder.parent.name} / {store.folder.name}"
         self.backup_hint.setText(text)
         self.backup_hint.setToolTip(str(store.folder) if store else "")
@@ -1695,11 +1801,18 @@ class MainWindow(GroupActions, ManualNamingActions, DeleteActions, PerformanceAc
         store = self.view_store
         data = read_experience(store)
         self.experience_retry.setEnabled(bool(data.get("place_id")) and self.settings.experience_enabled and (self.settings.api_info or self.settings.api_cover))
-        self.experience_repair.setEnabled(bool(store and (store.folder / "folder.ico").is_file()))
+        shared = self.is_shared_view()
+        if shared and store.visit_id:
+            data = data | store.visit_identity
+        folder = store.experience_folder if shared else store.folder if store else None
+        self.experience_repair.setEnabled(bool(folder and (folder / "folder.ico").is_file()))
         esc = lambda value: html.escape(str(value or tr('尚未识别')))
         if not store:
             message = self.engine.experience.tracker.message if self.settings.experience_enabled else tr('体验识别已关闭，可在设置中开启。')
             self.experience_text.setHtml(tr('<p>尚无备份会话</p><p>{0}</p><p>开始备份后在这里显示此会话的体验信息。</p>', esc(message)))
+            return
+        if shared and not folder:
+            self.experience_text.setHtml(tr('<p>所有音频</p><p>右键音频可查看它出现过的体验。也可从历史会话打开单个体验。</p>'))
             return
         parts = []
         if data.get('fetched_at'):
@@ -1708,11 +1821,11 @@ class MainWindow(GroupActions, ManualNamingActions, DeleteActions, PerformanceAc
             parts.append(f'<p>{source} · {obtained}</p>')
         if data.get('stale_cache'):
             parts.append(tr('<p>更新失败，暂时显示旧缓存；有效期没有延长。</p>'))
-        icon = store.folder / "experience.png"
+        icon = folder / "experience.png"
         image_tag = ""
         if icon.is_file() and data:
             image_tag = f'<td width="80"><img src="{html.escape(QUrl.fromLocalFile(str(icon)).toString(), quote=True)}" width="72" height="72"></td>'
-        parts.append(f"<table cellspacing='0' cellpadding='2'><tr>{image_tag}<td><b>{esc(data.get('name') or tr('等待体验信息'))}</b><br><br>{(tr('历史会话') if self.history_folder else tr('当前备份会话'))}</td></tr></table>")
+        parts.append(f"<table cellspacing='0' cellpadding='2'><tr>{image_tag}<td><b>{esc(data.get('name') or tr('等待体验信息'))}</b><br><br>{(tr('历史会话') if self.history_folder or self.shared_history is not None else tr('当前备份会话'))}</td></tr></table>")
         parts.append(tr('<p>Place ID：{0}<br>Universe ID：{1}<br>服务器 ID：<br>{2}</p>', esc(data.get('place_id')), esc(data.get('universe_id')), esc(data.get('server_id'))))
         status = data.get("status")
         automatic = ((self.settings.api_info and self.settings.auto_update_info)
@@ -1749,6 +1862,11 @@ class MainWindow(GroupActions, ManualNamingActions, DeleteActions, PerformanceAc
     def experience_result(self, result):
         engine = self.engine
         def accept(store):
+            if store and self.engine is engine and engine.shared:
+                if engine.store and engine.shared.key:
+                    engine.store.revision = None
+                self.refresh_shared_view()
+                return
             if store and self.view_store and store.session_id == self.view_store.session_id:
                 self.show_experience()
             if store and self.history_dialog:
@@ -1761,6 +1879,10 @@ class MainWindow(GroupActions, ManualNamingActions, DeleteActions, PerformanceAc
         if not self.view_store:
             return
         store, engine = self.view_store, self.engine
+        if self.is_shared_view():
+            if not store.experience_folder:
+                return
+            store = engine.shared.identity_store(store.key)
         def accept(jobs):
             self.experience_client.offer(jobs)
             self.show_experience()
@@ -1768,13 +1890,16 @@ class MainWindow(GroupActions, ManualNamingActions, DeleteActions, PerformanceAc
 
     def repair_experience(self):
         if self.view_store:
-            folder = self.view_store.folder
+            folder = self.view_store.experience_folder if self.is_shared_view() else self.view_store.folder
+            if not folder:
+                return
             self.run_io(lambda _: repair_folder_icon(folder), lambda _: self.log(tr('文件夹图标已修复；资源管理器缓存可能需要刷新。')), tr('修复文件夹图标…'))
 
     def apply_filter(self, *_):
         if not hasattr(self, "proxy"):
             return
-        self.proxy.apply(self.search.text(), self.format_combo.currentText())
+        playlist = (self.shared_playlist.currentData() or '') if self.is_shared_view() else ''
+        self.proxy.apply(self.search.text(), self.format_combo.currentText(), playlist)
         self.empty_label.setVisible(self.proxy.rowCount() == 0)
         self.empty_label.setText(tr('没有匹配的音频') if self.model.rows else tr('尚无备份音频 · 等待缓存出现，或选择历史会话'))
         self.schedule_covers()
@@ -1810,7 +1935,13 @@ class MainWindow(GroupActions, ManualNamingActions, DeleteActions, PerformanceAc
             self.copy_action.setEnabled(enabled)
             self.export_action.setEnabled(enabled)
             self.detailed_selected_action.setEnabled(enabled)
+        shared = self.is_shared_view()
+        self.shared_import_action.setVisible(self.engine.shared is not None)
+        self.shared_import_details_action.setVisible(self.engine.shared is not None)
+        self.add_group_button.setText(tr('添加歌单' if shared else '添加分组'))
         self.add_group_button.setEnabled(bool(self.view_store and not self.group_edit_busy()))
+        for action in self.legacy_more:
+            action.setVisible(not shared)
         menu = self.history_more_button.menu()
         for action in list(menu.actions()):
             if action.property('library_action'):
@@ -1819,8 +1950,14 @@ class MainWindow(GroupActions, ManualNamingActions, DeleteActions, PerformanceAc
             for label, callback in (('应用体验资料更新', self.update_library), ('查看进入记录', self.visits_library),
                                     ('建立还原点', self.checkpoint_library), ('回退版本', self.restore_library), ('恢复收录', self.resume_library), ('音频黑名单', self.manage_blacklist)):
                 action = menu.addAction(tr(label), callback); action.setProperty('library_action', True)
-        self.history_more_button.setVisible(bool(self.history_folder and self.view_store))
-        self.history_more_button.setEnabled(bool(self.view_store and (self.view_store.records or self.view_store.layout.get('mode') == 'experience') and not self.browse_task and not self.metadata_job and not self.export_task and not self.export_pending and not getattr(self, 'library_busy', False)))
+        if shared:
+            actions = [('全局黑名单', lambda: self.shared_blacklist(True))]
+            if self.view_store.key:
+                actions += [('体验黑名单', lambda: self.shared_blacklist(False))]
+            for label, callback in actions:
+                menu.addAction(tr(label), callback).setProperty('library_action', True)
+        self.history_more_button.setVisible(bool(shared or (self.history_folder and self.view_store)))
+        self.history_more_button.setEnabled(bool(self.view_store and (shared or self.view_store.records or self.view_store.layout.get('mode') == 'experience') and not self.browse_task and not self.metadata_job and not self.export_task and not self.export_pending and not getattr(self, 'library_busy', False)))
         ready = self.current_path is not None
         self.play_button.setEnabled(ready or bool(self.selected_paths()))
         self.previous_button.setEnabled(any(row["path"] for row in self.model.rows))
@@ -1889,6 +2026,13 @@ class MainWindow(GroupActions, ManualNamingActions, DeleteActions, PerformanceAc
         else:
             self.table.clearSelection()
 
+    def update_playing_label(self, row):
+        filename = Path(self.current_path).name
+        name = row.get('name') if row.get('shared') else ''
+        title = f'{name} ({filename})' if name and name != filename else filename
+        self.now_playing.setText(title)
+        self.now_playing.setToolTip(title + '\n' + self.current_path if name else self.current_path)
+
     def play_path(self, path, request_id=None):
         if request_id is None:
             self.play_request_id += 1
@@ -1913,18 +2057,16 @@ class MainWindow(GroupActions, ManualNamingActions, DeleteActions, PerformanceAc
         self.current_cache_path = None
         self.current_audio_key = None
         self.current_art_key = None
-        self.now_playing.setText(Path(path).name)
-        self.now_playing.setToolTip(str(path))
+        record = next((row for row in self.model.rows if row['path'] == self.current_path), {})
+        self.update_playing_label(record)
         self.external_button.setEnabled(True)
         art = None
-        for row in self.model.rows:
-            if row["path"] == self.current_path:
-                self.current_audio_key = self.model.cover_key(row)
-                icon = self.model.covers.get(self.model.cover_key(row))
-                if icon is not None:
-                    art = icon.pixmap(192, 192)
-                    self.current_art_key = self.current_audio_key
-                break
+        if record:
+            self.current_audio_key = self.model.cover_key(record)
+            icon = self.model.covers.get(self.current_audio_key)
+            if icon is not None:
+                art = icon.pixmap(192, 192)
+                self.current_art_key = self.current_audio_key
         self.set_playing_artwork(art)
         self.schedule_covers()
         self.wave.clear()
@@ -1936,7 +2078,6 @@ class MainWindow(GroupActions, ManualNamingActions, DeleteActions, PerformanceAc
         self.wave_pending = None
         if self.wave_task:
             self.wave_task.requestInterruption()
-        record = next((row for row in self.model.rows if row['path'] == str(path)), {})
         expected = record.get('sha256', '')
         audio_hash = record.get('source_sha256', '')
         def prepared(result):
@@ -2097,13 +2238,15 @@ class MainWindow(GroupActions, ManualNamingActions, DeleteActions, PerformanceAc
 
     def sync_play_modes(self):
         entries = [('播完停止', 'stop'), ('顺序播放', 'list'), ('单曲循环', 'one'), ('全部循环', 'all')]
-        if audio_groups(self.view_store) and not self.browse_task:
+        if self.is_shared_view() and self.shared_playlist.currentData():
+            entries += [('歌单循环', 'group_loop'), ('歌单顺序', 'group_list')]
+        elif audio_groups(self.view_store) and not self.browse_task:
             entries += [('组内循环', 'group_loop'), ('组内顺序', 'group_list')]
         mode = self.settings.play_mode
         if len(entries) == 4:
             mode = {'group_loop': 'all', 'group_list': 'list'}.get(mode, mode)
         with QSignalBlocker(self.play_mode):
-            if self.play_mode.count() != len(entries):
+            if [self.play_mode.itemText(i) for i in range(self.play_mode.count())] != [tr(label) for label, _ in entries]:
                 self.play_mode.clear()
                 for label, value in entries:
                     self.play_mode.addItem(tr(label), value)
@@ -2113,7 +2256,16 @@ class MainWindow(GroupActions, ManualNamingActions, DeleteActions, PerformanceAc
         self.settings.play_mode = self.play_mode.currentData() or 'stop'
         self.save_preferences()
 
+    def playback_sort_value(self, row):
+        column = max(0, self.proxy.sortColumn())
+        if column == 0 and self.is_shared_view():
+            return self.model.rows[row]['shared_name_order']
+        value = self.model.index(row, column).data(Qt.ItemDataRole.UserRole)
+        return value.casefold() if isinstance(value, str) else value
+
     def playback_order(self, mode):
+        if self.is_shared_view():
+            return [row for row, _ in self.shared_playback_entries(mode)]
         if mode not in ('all', 'group_loop', 'group_list'):
             return [self.proxy.mapToSource(self.proxy.index(i, 0)).row()
                     for i in range(self.proxy.rowCount()) if self.proxy_row(i)['path']]
@@ -2128,16 +2280,15 @@ class MainWindow(GroupActions, ManualNamingActions, DeleteActions, PerformanceAc
             group = current.get('group_id', '') if current else min(
                 (rows[i] for i in playlist), key=lambda row: row.get('group_order', 0)).get('group_id', '')
             playlist = [i for i in playlist if rows[i].get('group_id', '') == group]
-        column = max(0, self.proxy.sortColumn())
-        def sort_key(row):
-            value = self.model.index(row, column).data(Qt.ItemDataRole.UserRole)
-            return value.casefold() if isinstance(value, str) else value
-        playlist.sort(key=sort_key, reverse=self.proxy.sortOrder() == Qt.SortOrder.DescendingOrder)
+        playlist.sort(key=self.playback_sort_value, reverse=self.proxy.sortOrder() == Qt.SortOrder.DescendingOrder)
         playlist.sort(key=lambda i: rows[i].get('group_order', 0))
         return playlist
 
     def play_neighbor(self, direction, wrap=True):
-        playlist = self.playback_order(self.play_mode.currentData())
+        mode = self.play_mode.currentData()
+        global_shared = self.is_shared_view() and mode in ('all', 'list')
+        entries = self.shared_playback_entries(mode) if global_shared else None
+        playlist = [row for row, _ in entries] if global_shared else self.playback_order(mode)
         if not playlist:
             return
         paths = [self.model.rows[i]['path'] for i in playlist]
@@ -2149,6 +2300,8 @@ class MainWindow(GroupActions, ManualNamingActions, DeleteActions, PerformanceAc
             return
         target %= len(paths)
         row = playlist[target]
+        if global_shared and self.shared_playlist.currentData():
+            self.follow_shared_playback_playlist(entries[target][1], row)
         group = self.model.rows[row].get('group_id', '')
         if self.proxy.group_collapsed(group):
             self.toggle_group(group)
@@ -2194,6 +2347,8 @@ class MainWindow(GroupActions, ManualNamingActions, DeleteActions, PerformanceAc
         if not paths:
             return
         menu = QMenu(self)
+        if self.is_shared_view():
+            return self.shared_context_menu(menu, point, paths)
         menu.addAction(tr('删除选中的音频…'), self.delete_selected)
         menu.addAction(tr('还原选中音频的元数据…'), self.restore_metadata)
         self.add_group_move_menu(menu)
@@ -2204,6 +2359,7 @@ class MainWindow(GroupActions, ManualNamingActions, DeleteActions, PerformanceAc
         menu.addAction(tr('另存为选中的音频(详细)'), lambda: self.export_detailed(False))
         if len(paths) == 1:
             menu.addSeparator()
+            menu.addAction(tr('查看音频信息…'), lambda: self.show_audio_information(paths[0]))
             menu.addAction(tr('手动重命名…'), self.rename_selected_manual)
             menu.addAction(tr('查看完整注释…'), lambda: self.show_full_comment(paths[0]))
             menu.addAction(tr('使用系统播放器打开'), lambda: self.open_external_path(paths[0]))
@@ -2274,6 +2430,8 @@ class MainWindow(GroupActions, ManualNamingActions, DeleteActions, PerformanceAc
         if isinstance(QApplication.focusWidget(), QLineEdit):
             QApplication.focusWidget().copy()
             return
+        if self.is_shared_view():
+            return self.shared_transfer(False, True)
         self.copy_archive_files(self.selected_paths())
 
     def copy_archive_files(self, paths):
@@ -2297,7 +2455,7 @@ class MainWindow(GroupActions, ManualNamingActions, DeleteActions, PerformanceAc
     def new_session(self):
         def accept(store):
             self.live_folder = store.folder
-            if self.history_folder is None:
+            if self.history_folder is None and self.shared_history is None:
                 self.display_store(store)
             self.last_session_refresh = 0
             self.log(tr('已新建会话：{0}', store.folder))
@@ -2326,6 +2484,9 @@ class MainWindow(GroupActions, ManualNamingActions, DeleteActions, PerformanceAc
             self.run_io(lambda _: None, lambda _: QTimer.singleShot(0, self.start_scan), foreground=False)
 
     def rebuild_current(self):
+        if self.engine.shared:
+            self.notify_error(tr('共享库索引记录体验关联。请使用完整性检查验证原件。'))
+            return
         if self.browse_task:
             self.notify_error(tr('请等待历史会话加载完成后再重建索引。'))
             return
@@ -2352,7 +2513,11 @@ class MainWindow(GroupActions, ManualNamingActions, DeleteActions, PerformanceAc
             for issue in issues:
                 self.log(issue)
             QMessageBox.information(self, tr('完整性检查'), message + ("\n\n" + "\n".join(issues[:10]) if issues else ""))
-        self.run_io(lambda cancelled: verify_session(folder, cancelled), accept, tr('检查文件完整性…'))
+        if self.is_shared_view():
+            view, library = self.view_store, self.engine.shared
+            self.run_io(lambda cancelled: library.verify(view, cancelled), accept, tr('检查文件完整性…'))
+        else:
+            self.run_io(lambda cancelled: verify_session(folder, cancelled), accept, tr('检查文件完整性…'))
 
     def open_settings(self):
         dialog = SettingsDialog(self.settings, self)
@@ -2363,6 +2528,10 @@ class MainWindow(GroupActions, ManualNamingActions, DeleteActions, PerformanceAc
                               experience_language=dialog.language.currentData(), roblox_logs=dialog.logs_path.text().strip(),
                               experience_auto_retry=dialog.auto_retry.isChecked(), experience_retry_seconds=dialog.retry_seconds.value())
             updated.backup_layout = dialog.backup_layout.currentData()
+            updated.shared_appearance = dialog.shared_appearance.currentData()
+            updated.shared_playlist_color_priority = dialog.shared_playlist_priority.currentData()
+            updated.shared_copy_options = dialog.shared_copy_preferences.options()
+            updated.shared_export_options = dialog.shared_export_preferences.options()
             updated.restore_enabled = dialog.restore_enabled.isChecked()
             updated.restore_count = dialog.restore_count.value()
             updated.api_info = dialog.api_info.isChecked(); updated.api_cover = dialog.api_cover.isChecked()
@@ -2396,7 +2565,7 @@ class MainWindow(GroupActions, ManualNamingActions, DeleteActions, PerformanceAc
 
     def apply_settings(self, settings):
         try:
-            if settings.backup_layout == 'experience' and not settings.experience_enabled:
+            if settings.backup_layout in ('experience', 'shared') and not settings.experience_enabled:
                 raise ValueError(tr('按体验分类需要开启体验检测。'))
             if not settings.source or not settings.backup_root:
                 raise ValueError(tr('源目录和备份目录不能为空。'))
@@ -2423,7 +2592,10 @@ class MainWindow(GroupActions, ManualNamingActions, DeleteActions, PerformanceAc
                 self.engine.options = policy(settings)
                 if self.engine.library:
                     self.engine.library.settings = settings
-                self.engine.residual.enabled = settings.residual_enabled
+                self.engine.residual.enabled = settings.residual_enabled and not self.engine.shared
+                if self.engine.shared:
+                    self.engine.shared.appearance = settings.shared_appearance
+                    self.refresh_shared_view()
                 self.engine.auto_session = settings.auto_session
                 self.engine.experience.configure(replace(settings))
                 # Requests were cancelled even when only the retry interval changed.
@@ -2432,6 +2604,9 @@ class MainWindow(GroupActions, ManualNamingActions, DeleteActions, PerformanceAc
             else:
                 self.engine = engine
                 self.history_folder = self.live_folder = None
+                self.shared_history = self.shared_playlist_scope = None
+                if self.shared_history_dialog:
+                    self.shared_history_dialog.close()
                 self.browse_token += 1
                 self.display_store(None)
                 self.set_sessions([])
@@ -2538,6 +2713,8 @@ class MainWindow(GroupActions, ManualNamingActions, DeleteActions, PerformanceAc
         self.close_pending = True
         self.media_controls.close()
         self.cancel_transfers()
+        if self.shared_history_dialog:
+            self.shared_history_dialog.close()
         for dialog in list(self.comment_dialogs):
             dialog.close()
         if self.history_dialog:
@@ -2556,7 +2733,7 @@ class MainWindow(GroupActions, ManualNamingActions, DeleteActions, PerformanceAc
         for task in (self.io_task, self.wave_task, self.cover_task, self.list_wave_task, self.memory_task, self.history_task, self.browse_task, self.play_prepare_task, self.export_task):
             if task:
                 task.requestInterruption()
-        if self.io_task or self.wave_task or self.cover_task or self.list_wave_task or self.memory_task or self.history_task or self.browse_task or self.play_prepare_task or self.export_task or (self.history_dialog and self.history_dialog.cover_task):
+        if self.io_task or self.wave_task or self.cover_task or self.list_wave_task or self.memory_task or self.history_task or self.browse_task or self.play_prepare_task or self.export_task or (self.history_dialog and self.history_dialog.cover_task) or (self.shared_history_dialog and self.shared_history_dialog.cover_task):
             self.status_label.setText(tr('正在安全结束后台任务…'))
             event.ignore()
             return
@@ -2577,5 +2754,6 @@ class MainWindow(GroupActions, ManualNamingActions, DeleteActions, PerformanceAc
         event.accept()
 
     def try_finish_close(self):
-        if not any((self.io_task, self.wave_task, self.cover_task, self.list_wave_task, self.memory_task, self.history_task, self.browse_task, self.play_prepare_task, self.export_task, self.history_dialog.cover_task if self.history_dialog else None)):
+        if not any((self.io_task, self.wave_task, self.cover_task, self.list_wave_task, self.memory_task, self.history_task, self.browse_task, self.play_prepare_task, self.export_task, self.history_dialog.cover_task if self.history_dialog else None,
+                    self.shared_history_dialog.cover_task if self.shared_history_dialog else None)):
             QTimer.singleShot(0, self.close)

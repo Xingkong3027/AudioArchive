@@ -6,7 +6,7 @@ The repository's [MIT License](LICENSE) applies to original Audio Archive materi
 
 ## Windows release
 
-The `v2.13.2` EXE was built with Python 3.14.5 x64 and PyInstaller 6.22.3. It embeds Mutagen and Qt for Python. Treat the GPL-covered combination as a GPLv3 distribution. The MIT permission for the original project code remains available separately. Qt components retain their upstream terms and notices.
+The `v2.14.4` EXE was built with Python 3.14.5 x64 and PyInstaller 6.22.3. It embeds Mutagen and Qt for Python. Treat the GPL-covered combination as a GPLv3 distribution. The MIT permission for the original project code remains available separately. Qt components retain their upstream terms and notices.
 
 | Component in or used to build the Windows bundle | Upstream terms and source |
 | --- | --- |
@@ -27,9 +27,9 @@ See [licenses/](licenses/) for included license texts. The installed packages an
 
 ### Obtain the application source and rebuild
 
-The `v2.13.2` tag points to the [application source used for the EXE](https://github.com/Xingkong3027/AudioArchive/tree/v2.13.2), including `requirements-lock.txt`, `AudioArchive.spec`, test data, and build scripts. GitHub also provides a source ZIP and tarball on the [release page](https://github.com/Xingkong3027/AudioArchive/releases/tag/v2.13.2). Use the versioned upstream source locations above for bundled dependencies.
+The `v2.14.4` tag points to the [application source used for the EXE](https://github.com/Xingkong3027/AudioArchive/tree/v2.14.4), including `requirements-lock.txt`, `AudioArchive.spec`, test data, and build scripts. GitHub also provides a source ZIP and tarball on the [release page](https://github.com/Xingkong3027/AudioArchive/releases/tag/v2.14.4). Use the versioned upstream source locations above for bundled dependencies.
 
-The MIT grant in this repository also covers the original Audio Archive source at that tag. The release's companion notices ZIP provides the license texts and this guide alongside the existing EXE.
+The MIT grant in this repository also covers the original Audio Archive source at that tag. The release's companion notices ZIP provides the license texts and this guide alongside the versioned EXE.
 
 To run with modified libraries, install your compatible Qt/PySide6/Shiboken or Mutagen build in the application's virtual environment and run `main.py`. To produce a new EXE, run PyInstaller in that same environment with the project's spec file. See [rebuild commands](README.en.md#run-and-build-from-source). The original bundle extracts its own copies of the DLLs, so installing another copy of Qt on Windows does not replace the embedded libraries.
 

@@ -29,11 +29,15 @@ class DeleteDialog(QDialog):
 
 
 class BlacklistDialog(QDialog):
-    def __init__(self, entries, parent=None):
+    def __init__(self, entries, parent=None, *, shared_scope=''):
         super().__init__(parent)
         self.setWindowTitle(tr('音频黑名单')); self.resize(620, 430)
         layout = QVBoxLayout(self)
-        hint = QLabel(tr('按原始音频内容识别，仅在此体验库生效。\n选中条目后移除，可再次备份源缓存中的相同音频。'))
+        if shared_scope:
+            self.setWindowTitle(tr('全局黑名单' if shared_scope == 'global' else '体验黑名单'))
+        hint = QLabel(tr('全局黑名单对共享库内的所有体验生效。' if shared_scope == 'global' else
+                         '按原始音频内容识别，仅在此体验库生效。') + '\n' +
+                      tr('选中条目后移除，可再次备份源缓存中的相同音频。'))
         hint.setWordWrap(True); layout.addWidget(hint)
         self.list = QListWidget(); self.list.setSelectionMode(QListWidget.SelectionMode.ExtendedSelection)
         for digest, item in entries.items():
@@ -49,11 +53,13 @@ class BlacklistDialog(QDialog):
         apply = buttons.button(QDialogButtonBox.StandardButton.Apply); apply.setText(tr('移除选中项')); apply.setEnabled(False)
         self.list.itemSelectionChanged.connect(lambda: apply.setEnabled(bool(self.list.selectedItems())))
         buttons.button(QDialogButtonBox.StandardButton.Cancel).setText(tr('关闭'))
-        buttons.accepted.connect(self.accept); buttons.rejected.connect(self.reject); layout.addWidget(buttons)
+        apply.clicked.connect(self.accept); buttons.rejected.connect(self.reject); layout.addWidget(buttons)
 
 
 class DeleteActions:
     def delete_selected(self, *, group_id=None):
+        if self.is_shared_view():
+            return self.shared_delete(globally=not bool(self.view_store.key))
         if (not self.view_store or self.browse_task or self.metadata_job or self.export_task or self.export_pending
                 or getattr(self, 'library_busy', False)):
             self.notify_error(tr('请等待当前文件处理任务结束。')); return

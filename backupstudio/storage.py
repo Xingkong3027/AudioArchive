@@ -17,13 +17,14 @@ def timestamp():
     return dt.datetime.now().astimezone().isoformat(timespec="milliseconds")
 
 
-def atomic_json(path: Path, value):
+def atomic_json(path: Path, value, *, compact=False):
     hidden = bool(path.exists() and getattr(path.stat(), 'st_file_attributes', 0) & 2)
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, temp = tempfile.mkstemp(prefix=f".{path.name}-", suffix=".tmp", dir=path.parent)
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as stream:
-            json.dump(value, stream, ensure_ascii=False, indent=2)
+            json.dump(value, stream, ensure_ascii=False, indent=None if compact else 2,
+                      separators=(',', ':') if compact else None)
             stream.flush()
             os.fsync(stream.fileno())
         os.replace(temp, path)

@@ -191,12 +191,15 @@ class BackupEngine:
         self.customizations = None
         self.residual = None
         self.library = None
+        self.shared = None
         self.layout = 'time'
         self.library_changes = []
         self.last_result = dict(sources=[], store=None, logs=[], waiting=False, session_pending=False)
 
     def new_session(self):
-        if self.layout == 'experience':
+        if self.shared:
+            self.store = self.shared.begin(self.experience.tracker.identity, self.experience)
+        elif self.layout == 'experience':
             self.store = self.library.select(self.experience.tracker.identity, self.experience)
         else:
             self.store = SessionStore.create(self.root)
@@ -205,7 +208,7 @@ class BackupEngine:
         self.previous_names = self.latest_names.copy()
         self.pending_removal = None
         self.session_change_pending = False
-        if self.experience:
+        if self.experience and not self.shared:
             try:
                 self.experience.bind(self.store, time.monotonic())
             except (OSError, ValueError):
@@ -269,9 +272,9 @@ class BackupEngine:
             return dict(self.last_result, store=self.store, logs=[], session_pending=False, more=False)
         now = time.monotonic()
         logs, sources, entries = [], [], []
-        if self.audio_cache and enabled:
+        if self.audio_cache and enabled and not self.shared:
             logs.extend(self.audio_cache.recover_backups(self.root, self.store, cancelled))
-        if self.store and enabled:
+        if self.store and enabled and not self.shared:
             self.store.recover()
         log_pending = False
         if self.experience:
@@ -338,8 +341,9 @@ class BackupEngine:
                 denied = self.denied.get(path.name)
                 if denied and denied[0] != deny_key:
                     self.denied.pop(path.name, None); denied = None
-                duplicate = already and self.duplicate_commits.get(path.name) == signature
-                state = tr('已重复' if duplicate else '已备份') if already else tr('等待写入稳定') if not stable else tr('待备份') if enabled else tr('备份已暂停')
+                duplicate = self.duplicate_commits.get(path.name)
+                saved_state = duplicate[1] if duplicate and duplicate[0] == signature else tr('已备份')
+                state = saved_state if already else tr('等待写入稳定') if not stable else tr('待备份') if enabled else tr('备份已暂停')
                 if excluded:
                     state = tr('上一体验遗留缓存')
                 if denied:
@@ -356,7 +360,7 @@ class BackupEngine:
                     if self.store is None or (self.layout == 'time' and self.store.folder.parent.name != dt.datetime.now().strftime("%Y-%m-%d")):
                         self.new_session()
                         logs.append(tr('新会话：{0} / {1}', self.store.folder.parent.name, self.store.folder.name))
-                    if self.customizations and (self.options.get('fields') or self.options.get('mode', 'date_title') != 'date_title'):
+                    if not self.shared and self.customizations and (self.options.get('fields') or self.options.get('mode', 'date_title') != 'date_title'):
                         self.customizations.add(self.store, force=True)
                     snapshot = None
                     if self.audio_cache:
@@ -369,7 +373,20 @@ class BackupEngine:
                             if key not in self.error_signatures:
                                 self.error_signatures.add(key)
                                 logs.append(tr('缓存暂不可写，直接保存正式备份：{0}', exc))
-                    if snapshot:
+                    shared_state = None
+                    if self.shared:
+                        if snapshot:
+                            with snapshot:
+                                record, added, shared_state = self.shared.ingest(snapshot.path, path.name, cancelled, digest=snapshot.digest)
+                        else:
+                            record, added, shared_state = self.shared.ingest(path, path.name, cancelled)
+                        if record is None:
+                            reason = shared_state
+                            self.denied[path.name] = ((self.store.session_id, identity_key(identity), signature), reason)
+                            copied += 1
+                            sources.append(dict(row, state=reason))
+                            continue
+                    elif snapshot:
                         with snapshot:
                             from .deletion import block_reason
                             reason = block_reason(self.store, snapshot.digest, identity)
@@ -412,14 +429,14 @@ class BackupEngine:
                     if added:
                         self.duplicate_commits.pop(path.name, None)
                     else:
-                        self.duplicate_commits[path.name] = signature
+                        self.duplicate_commits[path.name] = (signature, shared_state or tr('已重复'))
                     copied += 1
-                    if self.residual:
+                    if not self.shared and self.residual:
                         self.residual.proof(path.name, identities[path.name], self.store, record)
-                    if self.options.get('hide'):
+                    if not self.shared and self.options.get('hide'):
                         from .file_options import hide_auxiliary
                         hide_auxiliary(self.store.folder, True)
-                    state = tr('已备份' if added else '已重复')
+                    state = shared_state or tr('已备份' if added else '已重复')
                     if added:
                         logs.append(tr('已备份：{0} → {1}', path.name, record.filename))
                 target = str(committed[1]) if already and not excluded and not denied else ''
@@ -442,8 +459,12 @@ class BackupEngine:
                 pass
         if self.library:
             self.library.settle(cancelled)
+        if self.shared and self.store:
+            self.shared.reload()
+            if self.store.key != self.shared.key or self.store.revision != self.shared.stamp:
+                self.store = self.shared.view(self.shared.key)
         candidates = []
-        if self.residual:
+        if not self.shared and self.residual:
             candidates = self.residual.observe(identities)
         reason = tr('检测到旧文件缺失 · 确认期间暂缓写入') if self.pending_removal else tr('正在同步积压日志 · 完成后自动继续') if self.experience and self.experience.tracker.backlog else tr('正在确认体验切换 · 确认后自动继续')
         self.last_result = {"pending_reason": reason, "sources": sources, "store": self.store, "logs": logs, "waiting": waiting,

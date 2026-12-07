@@ -66,6 +66,7 @@ class CoverTask(QThread):
             try:
                 stat = path.stat()
                 if stat.st_size > 8 * 1024 * 1024 or path.is_symlink():
+                    results.append((folder, None, None))
                     continue
                 results.append((folder, (stat.st_mtime_ns, stat.st_size), decode_cover(path.read_bytes(), 100)))
             except OSError:
@@ -81,7 +82,22 @@ class SessionFilter(QSortFilterProxyModel):
 
     def filterAcceptsRow(self, row, parent):
         data = self.sourceModel().index(row, 0).data(Qt.ItemDataRole.UserRole)
-        return bool(data) and data.get("kind", "time") == self.kind and (not self.day or self.day == data["day"]) and self.query in " ".join(str(value) for value in data.values()).casefold()
+        if not data:
+            return False
+        if data.get('kind') == 'shared-all':
+            return True
+        return (data.get('kind', 'time') == self.kind and (not self.day or self.day == data['day'])
+                and self.query in ' '.join(str(value) for value in data.values()).casefold())
+
+    def lessThan(self, left, right):
+        source = self.sourceModel()
+        a = source.index(left.row(), 0).data(Qt.ItemDataRole.UserRole)
+        b = source.index(right.row(), 0).data(Qt.ItemDataRole.UserRole)
+        all_a = bool(a and a.get('kind') == 'shared-all')
+        all_b = bool(b and b.get('kind') == 'shared-all')
+        if all_a != all_b:
+            return all_b if self.sortOrder() == Qt.SortOrder.DescendingOrder else all_a
+        return super().lessThan(left, right)
 
     def apply(self, query, day):
         self.beginFilterChange()
@@ -221,30 +237,37 @@ class HistoryDialog(QDialog):
         end = self.table.rowAt(self.table.viewport().height() - 1)
         if end < 0:
             end = min(self.proxy.rowCount() - 1, start + 18)
-        folders = []
+        targets = {}
         for row in range(max(0, start - 3), min(self.proxy.rowCount(), end + 4)):
             data = self.proxy.index(row, 0).data(Qt.ItemDataRole.UserRole)
             if not data:
                 continue
-            folder = data['folder']
+            folder = data.get('cover_folder', data['folder'])
+            if not folder:
+                continue
+            model_row = self.row_paths.get(data['folder'])
+            if model_row is None:
+                continue
             saved = self.cover_cache.get(folder)
             if saved:
-                model_row = self.row_paths.get(folder)
-                if model_row is not None and saved[1] is not None:
-                    self.model.item(model_row, 1).setIcon(saved[1])
+                item = self.model.item(model_row, 1)
+                if saved[1] is not None and item.icon().cacheKey() != saved[1].cacheKey():
+                    item.setIcon(saved[1])
             else:
-                folders.append(folder)
-        if not folders:
+                targets.setdefault(folder, []).append(data['folder'])
+        if not targets:
             return
-        task = self.cover_task = CoverTask(folders[:24], self)
+        task = self.cover_task = CoverTask(list(targets)[:24], self)
         def accept(results):
             for folder, stamp, image in results:
                 icon = QIcon(QPixmap.fromImage(image)) if image is not None and not image.isNull() else None
                 self.cover_cache[folder] = stamp, icon, image
                 self.cover_cache.move_to_end(folder)
-                row = self.row_paths.get(folder)
-                if row is not None and icon is not None:
-                    self.model.item(row, 1).setIcon(icon)
+                if icon is not None:
+                    for row_id in targets.get(folder, ()):
+                        row = self.row_paths.get(row_id)
+                        if row is not None:
+                            self.model.item(row, 1).setIcon(icon)
             while len(self.cover_cache) > 256:
                 self.cover_cache.popitem(last=False)
             self.preview()
@@ -281,6 +304,9 @@ class HistoryDialog(QDialog):
         else:
             self.apply_filter()
 
+    def entry_count(self):
+        return len(self.entries)
+
     def set_entries(self, entries, error=""):
         selected = self.selected()
         wanted = selected.get("folder") if selected else None
@@ -292,7 +318,8 @@ class HistoryDialog(QDialog):
         self.model.removeRows(0, self.model.rowCount())
         counts = {}
         for data in entries:
-            counts[data["day"]] = counts.get(data["day"], 0) + 1
+            if data['day'] and ('shared_scope' not in data or data['kind'] == self.proxy.kind):
+                counts[data['day']] = counts.get(data['day'], 0) + 1
             items = [QStandardItem(text) for text in (data["day"] + "\n" + data["time"].replace("-", ":", 2), data["name"], str(data["count"]) if data['count'] is not None else '…', data["status"])]
             items[0].setData(data, Qt.ItemDataRole.UserRole)
             for item in items:
@@ -302,7 +329,7 @@ class HistoryDialog(QDialog):
             self.model.appendRow(items)
         self.dates.blockSignals(True)
         self.dates.clear()
-        self.dates.addItem(tr('全部日期 · {0}', len(entries)))
+        self.dates.addItem(tr('全部日期 · {0}', self.entry_count()))
         self.dates.item(0).setData(Qt.ItemDataRole.UserRole, "")
         chosen = 0
         for date in sorted(counts, reverse=True):
@@ -383,7 +410,7 @@ class HistoryDialog(QDialog):
     def apply_filter(self, *_):
         item = self.dates.currentItem()
         self.proxy.apply(self.search.text(), item.data(Qt.ItemDataRole.UserRole) if item else "")
-        self.status.setText(tr('{0} 个匹配会话 / 共 {1} 个', self.proxy.rowCount(), len(self.entries)))
+        self.status.setText(tr('{0} 个匹配会话 / 共 {1} 个', self.proxy.rowCount(), self.entry_count()))
         scope = tr('全部日期') if self.all_days else tr('最近 {0} 天', self.days)
         self.status.setText(scope + ' · ' + self.status.text() + (tr(' · 加载中…') if self.loading else ''))
         if not self.proxy.rowCount() and not self.all_days:
@@ -411,16 +438,28 @@ class HistoryDialog(QDialog):
         self.reveal.setEnabled(bool(data))
         self.cover.clear()
         self.details.clear()
-        self.path_label.setText(data["folder"] if data else tr('选择一个会话后可打开，或双击列表。'))
+        self.path_label.setText((data.get('cover_folder') or data['folder']) if data else tr('选择一个会话后可打开，或双击列表。'))
         if not data:
             self.cover.setText(tr('尚未选择会话'))
             return
-        cached = self.cover_cache.get(data['folder'])
+        cached = self.cover_cache.get(data.get('cover_folder', data['folder']))
         pixmap = QPixmap.fromImage(cached[2]) if cached and cached[2] is not None else QPixmap()
         if not pixmap.isNull():
             self.cover.setPixmap(pixmap.scaled(100, 100, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation))
         else:
             self.cover.setText(tr('暂无体验封面'))
+        if 'shared_scope' in data:
+            key, visit = data['shared_scope']
+            content = tr('{0}\n\n{1} 个音频 · {2}', data['name'], data['count'], data['status'])
+            if key:
+                if not visit:
+                    content += '\n' + tr('{0} 次进入', data['visits'])
+                content += '\n\n' + tr('Universe ID: {0}\nPlace ID: {1}\n服务器 ID: {2}',
+                                          data['universe_id'] or '—', data['place_id'] or '—', data['server_id'] or '—')
+                if data['description']:
+                    content += '\n\n' + data['description']
+            self.details.setPlainText(content)
+            return
         if data.get('kind') == 'experience':
             self.details.setPlainText(tr('{0}\n\n{1} 个独立音频 · {2} 次进入\n{3} 个还原点\n\nUniverse ID: {4}\n最近 Place ID: {5}\n\n{6}',
                 data['name'], data['count'], data.get('visits', 0), data.get('restore_count', 0), data['universe_id'] or '—',
@@ -441,8 +480,9 @@ class HistoryDialog(QDialog):
         data = self.selected()
         if data:
             try:
-                if not Path(data["folder"]).is_dir():
+                folder = data.get('cover_folder') or data['folder']
+                if not Path(folder).is_dir():
                     raise FileNotFoundError(tr('会话目录已不存在，请刷新列表'))
-                QDesktopServices.openUrl(QUrl.fromLocalFile(data["folder"]))
+                QDesktopServices.openUrl(QUrl.fromLocalFile(folder))
             except OSError as exc:
                 self.status.setText(str(exc))

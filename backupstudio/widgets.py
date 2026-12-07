@@ -14,6 +14,7 @@ WAVE_ROLE = Qt.ItemDataRole.UserRole + 2
 GROUP_COLOR_ROLE = Qt.ItemDataRole.UserRole + 3
 GROUP_HEADER_ROLE = Qt.ItemDataRole.UserRole + 4
 GROUP_COLLAPSED_ROLE = Qt.ItemDataRole.UserRole + 5
+PLAYLIST_COLORS_ROLE = Qt.ItemDataRole.UserRole + 6
 
 
 class FileTable(QTableView):
@@ -110,7 +111,8 @@ class RowWaveDelegate(QStyledItemDelegate):
         date = source.columns[index.column()][0] in ('backed_at', 'created_ns')
         tint = index.data(GROUP_COLOR_ROLE)
         header = index.data(GROUP_HEADER_ROLE)
-        if not peaks and not tint and not header:
+        colors = index.data(PLAYLIST_COLORS_ROLE) if index.column() == 0 else ()
+        if not peaks and not tint and not header and not colors:
             if not date:
                 return super().paint(painter, option, index)
             opt = QStyleOptionViewItem(option)
@@ -164,6 +166,10 @@ class RowWaveDelegate(QStyledItemDelegate):
             height = peaks[min(len(peaks) - 1, i * len(peaks) // count)] / maximum * opt.rect.height() * .40
             x = int(left + (i + .5) * width / count)
             painter.drawLine(x, int(middle - height), x, int(middle + height))
+        if colors:
+            for offset, color in enumerate(colors[:4]):
+                painter.fillRect(opt.rect.right() - 6 - offset * 5, middle - 6, 3, 12, QColor(color))
+            opt.rect.adjust(0, 0, -8 - min(4, len(colors)) * 5, 0)
         # The normal Qt renderer draws icon, elided text and focus above our background.
         opt.state &= ~QStyle.StateFlag.State_Selected
         opt.features &= ~QStyleOptionViewItem.ViewItemFeature.Alternate
@@ -269,8 +275,11 @@ class FileModel(QAbstractTableModel):
         row = self.rows[index.row()]
         key = self.columns[index.column()][0]
         value = row.get(key, "")
+        if role == PLAYLIST_COLORS_ROLE:
+            return [p[2] for p in row.get('playlists', ())]
         if role == GROUP_COLOR_ROLE:
-            return row.get('group_color')
+            playlists = row.get('playlists')
+            return playlists[0][2] if playlists else row.get('group_color')
         if role == GROUP_HEADER_ROLE:
             return bool(row.get('group_header'))
         if row.get('group_header'):
@@ -290,9 +299,17 @@ class FileModel(QAbstractTableModel):
             created = dt.datetime.fromtimestamp(row["created_ns"] / 1e9).strftime("%Y-%m-%d %H:%M:%S") if row.get("created_ns") else ""
             if self.source:
                 return '\n'.join(part for part in (row['path'], row.get('state', ''), size_text(row['size']), created) if part)
+            if row.get('playlists') and key == 'name':
+                return row['name'] + '\n' + ', '.join(p[1] for p in row['playlists'])
             return (str(row.get('format', '')) + ' / ' + str(row.get('codec', '')) + '\n') + tr('{0}\n原名：{1}\n{2}\n{3}', row.get('path', ''), row.get('original_name', ''), row.get('state', ''), created).rstrip()
         if role == Qt.ItemDataRole.ForegroundRole and key == "state":
-            return QColor("#73d9bc" if value == tr('已备份') else "#87b9fd" if value == tr('已重复') else "#e1b276" if value == tr('稍后重试') else "#93a5be")
+            colors = {
+                tr('已备份'): '#73d9bc', tr('已重复'): '#87b9fd', tr('重复(体验)'): '#87b9fd',
+                tr('重复(全局)'): '#a9a2ff', tr('稍后重试'): '#e1b276',
+                tr('黑名单'): '#e1b276', tr('黑名单(体验)'): '#e1b276',
+                tr('黑名单(全局)'): '#f29b87',
+            }
+            return QColor(colors.get(value, '#93a5be'))
         if role == Qt.ItemDataRole.FontRole and key == 'backed_at':
             from PySide6.QtGui import QFont
             font = QFont(); font.setPointSize(8); return font
@@ -315,7 +332,8 @@ class FileModel(QAbstractTableModel):
     @staticmethod
     def cover_key(row):
         return (row.get("stable_id", row["path"]), row.get("size", 0),
-                row.get("sha256", ""), row.get("source_mtime_ns", 0))
+                row.get("sha256", ""), row.get("source_mtime_ns", 0),
+                row.get("experience_cover", ""), row.get("experience_cover_revision", 0))
 
     def set_covers(self, results):
         for key, image in results:
@@ -390,6 +408,7 @@ class FileFilter(QSortFilterProxyModel):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.query = ""
+        self.playlist = ''
         self.extension = tr('全部格式')
         self.collapsed = set()
         self.setSortRole(Qt.ItemDataRole.UserRole)
@@ -401,14 +420,24 @@ class FileFilter(QSortFilterProxyModel):
             return True
         if 'group_order' in row and row['group_id'] in self.collapsed and not self.query:
             return False
+        if self.playlist and not any(p[0] == self.playlist for p in row.get('playlists', ())):
+            return False
+        return self.matches_audio(row)
+
+    def matches_audio(self, row):
         if self.extension != tr('全部格式') and row.get('format') != self.extension:
             return False
         if not self.query:
             return True
-        text = " ".join(str(row.get(k, "")) for k in ("name", "original_name", "title")).casefold()
-        return self.query.casefold() in text and (self.extension == tr('全部格式') or row.get("format") == self.extension)
+        fields = ('name', 'original_name', 'title', 'original_title', 'sha256', 'source_sha256')
+        return self.query in ' '.join(str(row.get(key, '')) for key in fields).casefold()
 
     def data(self, index, role=Qt.ItemDataRole.DisplayRole):
+        if role == GROUP_COLOR_ROLE and self.playlist and index.isValid():
+            row = self.sourceModel().rows[self.mapToSource(index).row()]
+            for pid, _, color in row.get('playlists', ()):
+                if pid == self.playlist:
+                    return color
         if role == GROUP_COLLAPSED_ROLE and index.isValid():
             row = self.sourceModel().rows[self.mapToSource(index).row()]
             return bool(row.get('group_header') and self.group_collapsed(row['group_id']))
@@ -421,6 +450,8 @@ class FileFilter(QSortFilterProxyModel):
         kb = (b.get('group_order', 0), not b.get('group_header'))
         if ka != kb:
             return ka < kb if self.sortOrder() == Qt.SortOrder.AscendingOrder else kb < ka
+        if left.column() == 0 and 'shared_name_order' in a and 'shared_name_order' in b:
+            return a['shared_name_order'] < b['shared_name_order']
         return super().lessThan(left, right)
 
     def group_collapsed(self, key):
@@ -439,12 +470,16 @@ class FileFilter(QSortFilterProxyModel):
             self.collapsed.clear()
             self.endFilterChange()
 
-    def apply(self, query, extension):
-        if (query, extension) == (self.query, self.extension):
+    def apply(self, query, extension, playlist=''):
+        query = query.strip().casefold()
+        if (query, extension, playlist) == (self.query, self.extension, self.playlist):
             return
+        playlist_changed = self.playlist != playlist
         self.beginFilterChange()
-        self.query, self.extension = query, extension
+        self.query, self.extension, self.playlist = query, extension, playlist
         self.endFilterChange()
+        if playlist_changed and self.rowCount():
+            self.dataChanged.emit(self.index(0, 0), self.index(self.rowCount() - 1, self.columnCount() - 1), [GROUP_COLOR_ROLE])
 
 
 class Waveform(QWidget):

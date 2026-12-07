@@ -5,6 +5,28 @@ import os
 from .storage import atomic_json
 
 
+def shared_transfer_options(value):
+    value = value if isinstance(value, dict) else {}
+    fields = value.get('fields', {})
+    parts = value.get('comment_parts', ['description'])
+    names = value.get('names')
+    source = value.get('source')
+    directory = value.get('directory', '')
+    return dict(
+        names=names if names in ('display', 'original', 'hash') else 'display',
+        source=source if source in ('appearance', 'first', 'last', 'hash') else 'appearance',
+        directory=directory if isinstance(directory, str) else '',
+        skip_dialog=value.get('skip_dialog') is True,
+        metadata_enabled=value.get('metadata_enabled') is True,
+        fields={k: v for k, v in fields.items()
+                if k in ('album', 'title', 'artist', 'date', 'comment', 'cover')
+                and (v in ('fill', 'replace') or (k == 'comment' and v == 'append'))}
+               if isinstance(fields, dict) else {},
+        comment_parts=[k for k in ('name', 'universe_id', 'place_id', 'server_id', 'description') if k in parts]
+                      if isinstance(parts, list) else [],
+    )
+
+
 @dataclass
 class Settings:
     source: str
@@ -13,6 +35,10 @@ class Settings:
     auto_session: bool = True
     backup_auto_start: bool = True
     backup_layout: str = 'time'
+    shared_appearance: str = 'hash'
+    shared_playlist_color_priority: str = 'small'
+    shared_copy_options: dict = field(default_factory=dict)
+    shared_export_options: dict = field(default_factory=dict)
     restore_enabled: bool = True
     restore_count: int = 10
     api_info: bool = True
@@ -78,9 +104,15 @@ class Settings:
                         setattr(defaults, key, value)
             except (OSError, ValueError):
                 pass
-        if defaults.backup_layout not in ('time', 'experience'):
+        if defaults.backup_layout not in ('time', 'experience', 'shared'):
             defaults.backup_layout = 'time'
-        if defaults.backup_layout == 'experience' and not defaults.experience_enabled:
+        if defaults.shared_appearance not in ('hash', 'first', 'last'):
+            defaults.shared_appearance = 'hash'
+        if defaults.shared_playlist_color_priority not in ('small', 'large'):
+            defaults.shared_playlist_color_priority = 'small'
+        defaults.shared_copy_options = shared_transfer_options(defaults.shared_copy_options)
+        defaults.shared_export_options = shared_transfer_options(defaults.shared_export_options)
+        if defaults.backup_layout in ('experience', 'shared') and not defaults.experience_enabled:
             defaults.backup_layout = 'time'
         defaults.restore_count = max(1, min(100, defaults.restore_count))
         defaults.proxy_port = max(1, min(65535, defaults.proxy_port))

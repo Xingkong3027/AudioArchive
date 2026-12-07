@@ -21,8 +21,12 @@ def read_experience(store):
     if not store:
         return {}
     try:
-        data = json.loads((store.folder / "experience.json").read_text(encoding="utf-8"))
-        if data.get("version") == 1 and data.get("session_id") == store.session_id:
+        folder = getattr(store, 'experience_folder', store.folder)
+        if folder is None:
+            return {}
+        data = json.loads((folder / "experience.json").read_text(encoding="utf-8"))
+        expected = 'shared-experience:' + store.key if store.layout.get('mode') == 'shared' else store.session_id
+        if data.get("version") == 1 and data.get("session_id") == expected:
             return data
     except (OSError, ValueError, AttributeError):
         pass
@@ -242,13 +246,14 @@ class ExperienceArchive:
             initial = self.revision == 0
             self.revision = self.tracker.revision
             identity = self.tracker.identity
-            if getattr(engine, 'residual', None):
+            if not engine.shared and getattr(engine, 'residual', None):
                 engine.residual.boundary(identity)
             had_identity, self.had_identity = self.had_identity, bool(identity)
             recent_cache = now - self.cache_boundary < 4
             # A just-created, unbound cache session and its delayed Join record are one transition.
-            pending = engine.store and not read_experience(engine.store).get("server_id") and recent_cache
-            if not initial and not pending:
+            pending = not engine.shared and engine.store and not read_experience(engine.store).get("server_id") and recent_cache
+            new_shared_identity = bool(engine.shared and engine.store and engine.shared.key == 'Unknown' and identity)
+            if (not initial or new_shared_identity) and not pending:
                 if engine.library:
                     engine.library.begin(identity)
                 engine.store = None
@@ -264,7 +269,10 @@ class ExperienceArchive:
                 engine.previous_names.clear()
             self.bind_after = now + (0.6 if identity else 2)
         if engine.store:
-            self.bind(engine.store, now)
+            if engine.shared:
+                engine.shared.refresh_identity(self.tracker.identity, self)
+            else:
+                self.bind(engine.store, now)
         return self.tracker.backlog or now < self.bind_after
 
     def cache_switched(self, now, committed):
@@ -332,7 +340,7 @@ class ExperienceArchive:
                     info_saved = bool(data.get('name')) and data.get('details_status') != 'error'
                     cover_saved = not cover_on or (data.get('icon_status') != 'error' and
                                                    (entry['store'].folder / 'experience.png').is_file())
-                    if entry['store'].layout.get('mode') == 'experience':
+                    if entry['store'].layout.get('mode') in ('experience', 'shared_identity'):
                         ttl = self.settings.experience_cache_hours * 3600
                         wall_time = time.time()
                         info_saved = (info_saved and data.get('language') == self.settings.experience_language and
@@ -379,7 +387,7 @@ class ExperienceArchive:
             if not data.get('universe_id'):
                 self.defer_retry(entry, result)
                 return None
-            data['decorated'] = False
+            data['decorated'] = store.layout.get('mode') == 'shared_identity'
             entry.update(failures=0, due=0)
             atomic_json(store.folder / 'experience.json', data)
             return store
@@ -406,8 +414,10 @@ class ExperienceArchive:
                 png, ico = image_assets(raw)
                 if not (store.folder / 'experience.png').exists() or (store.folder / 'experience.png').read_bytes() != png:
                     atomic_bytes(store.folder / 'experience.png', png)
-                if self.settings.update_icon or not (store.folder / 'folder.ico').exists():
+                if store.layout.get('mode') == 'shared_identity' or self.settings.update_icon or not (store.folder / 'folder.ico').exists():
                     atomic_bytes(store.folder / 'folder.ico', ico)
+                    if store.layout.get('mode') == 'shared_identity':
+                        repair_folder_icon(store.folder)
                 data.update(icon_status='ready', cover_fetched_at=result.get('cover_fetched_at') or result.get('fetched_at') or time.time())
             except (OSError, ValueError, KeyError) as exc:
                 errors.append(str(exc)); data['icon_status'] = 'error'
@@ -440,9 +450,9 @@ class ExperienceArchive:
                                  old_applied['cover_hash'] != hashlib.sha256((store.folder / 'experience.png').read_bytes()).hexdigest())
             data['update_available'] = cover_changed or any(old_applied.get(k) != data.get(k) for k in ('name', 'description') if old_applied.get('name'))
         # Partial name/icon results can be decorated, independently of the other API.
-        data.update(decorated=False, decoration_error='')
+        data.update(decorated=store.layout.get('mode') == 'shared_identity', decoration_error='')
         atomic_json(store.folder / "experience.json", data)
-        if self.settings.hide_sidecars:
+        if self.settings.hide_sidecars and store.layout.get('mode') != 'shared_identity':
             from .file_options import hide_auxiliary
             hide_auxiliary(store.folder, True)
         return store
@@ -454,7 +464,7 @@ class ExperienceArchive:
 
     def retry(self, store):
         data = read_experience(store)
-        if not data.get("place_id") or (not data.get("server_id") and store.layout.get("mode") != "experience"):
+        if not data.get("place_id") or (not data.get("server_id") and store.layout.get("mode") not in ('experience', 'shared_identity')):
             raise ValueError(tr('此会话没有可靠的 Roblox 体验记录，不能用当前游戏的信息补写历史会话。'))
         entry = self.entries.setdefault(store.session_id, {"store": store, "data": data})
         entry.update(store=store, data=data, inflight=False, due=0, force_refresh=True, failures=0)
@@ -468,6 +478,8 @@ class ExperienceArchive:
             return renames
         for entry in list(self.entries.values()):
             store, data = entry["store"], entry["data"]
+            if store.layout.get('mode') == 'shared_identity':
+                continue
             if store.layout.get('mode') != 'experience' and data.get('status') == 'error' and self.settings.api_cover:
                 continue
             if (not (data.get('name') or data.get('universe_id') or (store.folder / 'folder.ico').exists())

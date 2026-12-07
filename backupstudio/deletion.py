@@ -36,7 +36,7 @@ def read_rules(store):
 def block_reason(store, digest, identity):
     rules = read_rules(store)
     if digest in rules['blacklist']:
-        return tr('已加入黑名单')
+        return tr('黑名单' if store.layout.get('mode') == 'experience' else '已加入黑名单')
     item = rules['removed'].get(digest)
     if item and (store.layout.get('mode') != 'experience' or item.get('identity') == identity_key(identity)):
         return tr('已删除 · 本次不收录')

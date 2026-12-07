@@ -65,8 +65,10 @@ def extract_tags(path):
         return dict(codec='MP3', prefix=base64.b64encode(prefix).decode('ascii'),
                     tail=base64.b64encode(tail).decode('ascii'))
     if isinstance(audio, (OggVorbis, OggOpus)):
-        return dict(codec=type(audio).__name__, values=dict(audio.tags or {}),
-                    vendor=getattr(audio.tags, 'vendor', ''))
+        values = {}
+        for key, value in audio.tags or ():
+            values.setdefault(key.lower(), []).append(value)
+        return dict(codec=type(audio).__name__, values=values, vendor=getattr(audio.tags, 'vendor', ''))
     return None
 
 
@@ -117,7 +119,8 @@ def copy_snapshot(source_folder, source_record, target_folder, target_record):
 
 def legacy_candidates(store, ids, cancelled=lambda: False):
     """Index old recovery copies once, using ID + original content identity."""
-    selected = {r.id: r for r in store.records if r.id in set(ids)}
+    ids = set(ids)
+    selected = {r.id: r for r in store.records if r.id in ids}
     result = {}
     for folder in sorted(store.folder.glob('.metadata-before-*')):
         if cancelled():
@@ -146,7 +149,7 @@ def legacy_candidates(store, ids, cancelled=lambda: False):
     return result
 
 
-def write_tags(path, tags, cancelled):
+def write_tags(path, tags, cancelled, *, padding=None):
     current = File(str(path))
     if isinstance(current, MP3) and tags.get('codec') == 'MP3':
         prefix = base64.b64decode(tags['prefix'], validate=True)
@@ -176,7 +179,7 @@ def write_tags(path, tags, cancelled):
             raise ValueError(tr('元数据恢复记录无效。'))
         current.tags.clear(); current.tags.update(values)
         current.tags.vendor = tags.get('vendor', '')
-        current.save()
+        current.save(padding=None if padding is None else lambda _: padding)
     else:
         raise ValueError(tr('此音频不支持元数据还原。'))
     if extract_tags(path) != tags:
