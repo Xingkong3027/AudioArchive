@@ -105,14 +105,20 @@ class ExperienceClient(QObject):
         # A total deadline also covers a server that trickles bytes indefinitely.
         deadline = QTimer(reply)
         deadline.setSingleShot(True)
-        deadline.timeout.connect(reply.abort)
+        abort_reason = ''
+        def abort(reason):
+            nonlocal abort_reason
+            abort_reason = reason
+            reply.abort()
+        deadline.timeout.connect(lambda: abort(tr('等待 Roblox API 响应超时')))
         deadline.start(15000)
-        reply.downloadProgress.connect(lambda received, total: reply.abort() if max(received, total) > 8 * 1024 * 1024 else None)
+        reply.downloadProgress.connect(lambda received, total: abort(tr('响应过大')) if max(received, total) > 8 * 1024 * 1024 else None)
 
         def done():
             deadline.stop()
             self.replies.discard(reply)
-            error = reply.errorString() if reply.error() != QNetworkReply.NetworkError.NoError else ""
+            status = reply.attribute(QNetworkRequest.Attribute.HttpStatusCodeAttribute)
+            error = abort_reason or (reply.errorString() if reply.error() != QNetworkReply.NetworkError.NoError else "")
             if error:
                 try:
                     detail = json.loads(bytes(reply.read(4096))).get('errors', [{}])[0].get('message', '')
@@ -120,6 +126,8 @@ class ExperienceClient(QObject):
                         error += ': ' + str(detail)[:300]
                 except (ValueError, TypeError, AttributeError, IndexError):
                     pass
+                if isinstance(status, int) and status >= 400:
+                    error = tr('HTTP {0}：{1}', status, error)
             value = None
             try:
                 delay = bytes(reply.rawHeader("Retry-After")).decode("ascii")
@@ -130,7 +138,7 @@ class ExperienceClient(QObject):
                     context["retry_after"] = max(context["retry_after"], min(86400, max(0, parsedate_to_datetime(delay).timestamp() - time.time())))
             except (ValueError, TypeError, UnicodeError, OverflowError):
                 pass
-            if reply.attribute(QNetworkRequest.Attribute.HttpStatusCodeAttribute) == 429:
+            if status == 429:
                 context['retry_after'] = max(context['retry_after'], 30)
                 self.cooldowns[host] = time.monotonic() + context['retry_after']
             if not error:

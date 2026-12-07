@@ -57,7 +57,7 @@ def check_version213(app, wait, root, report):
             wait(lambda: not window.library_busy and not window.io_task)
         groups = audio_groups(store)
         first = next(iter(groups))
-        assert groups[first]['number'] == 1 and groups[first]['name'] == '分组1'
+        assert groups[first]['number'] == 1 and groups[first]['name'] == '歌单 1'
         def setup(dialog, number):
             dialog.number.setValue(number)
             return QDialog.DialogCode.Accepted
@@ -86,19 +86,18 @@ def check_version213(app, wait, root, report):
             window.edit_group(first)
             wait(lambda: not window.library_busy and not window.io_task)
         assert list(audio_groups(SessionStore(store.folder).load())) == [tenth, first]
-        assert window.proxy_row(0)['group_id'] == tenth
+        assert window.shared_playlist.itemData(1) == tenth
+        window.shared_playlist.setCurrentIndex(window.shared_playlist.findData(first))
 
         window.play_mode.setCurrentIndex(window.play_mode.findData('group_list'))
         window.current_path = paths[1]
-        window.toggle_group(first)
         class TestGroupMenu(QMenu):
             def exec(self, *_):
-                action = next(a for a in self.actions() if a.text() == '复制分组内文件')
+                action = next(a for a in self.actions() if a.text() == '复制歌单内文件')
                 assert action.isEnabled()
                 action.trigger()
         with patch('backupstudio.groups_ui.QMenu', TestGroupMenu):
             window.group_context_menu({'group_id': first}, QPoint())
-        assert window.proxy.group_collapsed(first)
         assert set(window.copied_paths) == set(paths[:2])
         assert {Path(url.toLocalFile()) for url in app.clipboard().mimeData().urls()} == set(map(Path, paths[:2]))
         with patch.object(window, 'play_path') as play:
@@ -130,16 +129,31 @@ def check_version213(app, wait, root, report):
         assert window.media_controls.artwork.startswith(b'\x89PNG')
         window.release_player()
         assert not window.media_controls.artwork
-        unclassified = [row for row in window.model.rows if not row.get('group_id')]
+        unclassified = [row for row in window.model.rows if not row['playlists']]
         assert unclassified and all(row.get('group_color') is None for row in unclassified)
-        assert any(row.get('group_header') for row in unclassified)
+        assert len(unclassified) == 1 and not any(row.get('group_header') for row in window.model.rows)
         window.grab().save(str(report.with_name(report.stem + '-v2131-ungrouped.png')))
+        window.shared_playlist.setCurrentIndex(0)
         select_records(ids[3:])
         QTest.mouseClick(window.wave, Qt.MouseButton.LeftButton, pos=window.wave.rect().center())
         assert window.focusWidget() is window.wave
         QTest.keyClick(window.wave, Qt.Key.Key_0, Qt.KeyboardModifier.KeypadModifier)
         wait(lambda: not window.library_busy and not window.io_task)
         assert store.records[3].group_id == tenth
+        select_records(ids[:1])
+        QTest.keyClick(window.table, Qt.Key.Key_0, Qt.KeyboardModifier.KeypadModifier)
+        wait(lambda: not window.library_busy and not window.io_task)
+        reopened = SessionStore(store.folder).load()
+        assert reopened.records[0].playlist_ids == [first, tenth]
+        assert len(window.transfer_records(False, group_id=tenth)) == 3
+        row = next(row for row in window.model.rows if row.get('id') == ids[0])
+        assert row['playlists'][0][0] == tenth
+        from dataclasses import replace
+        window.apply_settings(replace(settings, archive_playlist_color_priority='large'))
+        wait(lambda: not window.io_task)
+        row = next(row for row in window.model.rows if row.get('id') == ids[0])
+        assert row['playlists'][0][0] == first
+        assert window.shared_playlist.currentData() == ''
         if sys.platform == 'win32':
             from winrt.runtime import ApartmentType, init_apartment, uninit_apartment
             from .media_controls import thumbnail_reference
@@ -156,9 +170,9 @@ def check_version213(app, wait, root, report):
         window.deleteLater()
     return [
         'cache columns fit narrow split and compact tabs while vertical scrolling works',
-        'blank group defaults, top-row and keypad shortcuts, persistent group numbers and ordering',
-        'group manual wrap, sequential stop, group and all repeat, collapsed group navigation',
+        'blank playlist defaults, top-row and keypad shortcuts, persistent numbers and multiple memberships',
+        'playlist manual wrap, sequential stop and global repeat',
         'playing artwork falls back to session cover and packaged WinRT can open its thumbnail stream',
         'ungrouped items use the normal background and player focus accepts group hotkeys',
-        'collapsed group menu copies every member as files and excludes other groups',
+        'playlist menu copies every member, ignore unassigned tracks, and configurable color priority',
     ]

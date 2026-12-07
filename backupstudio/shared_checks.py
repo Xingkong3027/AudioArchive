@@ -9,7 +9,7 @@ from unittest.mock import patch
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QImage
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication, QDialog, QFileDialog, QTabWidget
+from PySide6.QtWidgets import QApplication, QDialog, QFileDialog, QLineEdit, QTabWidget
 
 from .app import MainWindow, SettingsDialog
 from .config import Settings
@@ -143,6 +143,7 @@ def check_shared(app, wait, root, report):
 
         def export_choices(dialog):
             prefs = dialog.findChild(SharedTransferPreferences)
+            assert not prefs.findChildren(QLineEdit)
             prefs.skip.setChecked(True)
             tags = prefs.tags
             tags.enabled.setChecked(True)

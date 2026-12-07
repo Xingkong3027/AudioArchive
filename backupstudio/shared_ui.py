@@ -13,8 +13,8 @@ from PySide6.QtWidgets import (QCheckBox, QDialog, QDialogButtonBox, QFileDialog
 
 from .config import shared_transfer_options
 from .deletion_ui import BlacklistDialog
-from .groups_ui import GroupDialog, next_group_number
-from .history import HistoryDialog
+from .groups_ui import GroupDialog, UNASSIGNED_PLAYLIST, audio_groups, next_group_number
+from .history import HistoryDialog, SharedSessionFilter
 from .i18n import tr
 from .manual_naming import ManualRenameDialog, manual_filename
 from .metadata_ui import JobDialog, scroll_page
@@ -25,6 +25,8 @@ from .storage import atomic_json
 
 
 class SharedHistory(HistoryDialog):
+    session_filter = SharedSessionFilter
+
     def __init__(self, parent):
         super().__init__(parent)
         self.setWindowTitle(tr('共享音频库历史'))
@@ -69,11 +71,15 @@ class SharedActions:
         self.run_io(read, show, tr('读取共享音频库…'), foreground=False)
 
     def sync_shared_playlists(self, view):
-        self.shared_playlist.setVisible(view is not None)
+        shared = self.is_shared_view()
+        groups = view.playlists if shared else audio_groups(view)
+        self.shared_playlist.setVisible(bool(shared or groups))
         scope = view.session_id if view else None
         chosen = (self.shared_playlist.currentData() or '') if scope == self.shared_playlist_scope else ''
-        playlists = sorted(view.playlists.items(), key=lambda item: item[1]['number']) if view else []
+        playlists = sorted(groups.items(), key=lambda item: item[1]['number'])
         entries = [(tr('所有音频'), '', '')] + [(f"{p['number']} · {p['name']}", key, p['color']) for key, p in playlists]
+        if playlists and not shared:
+            entries.append((tr('未分类'), UNASSIGNED_PLAYLIST, ''))
         color_role = Qt.ItemDataRole.UserRole + 1
         with QSignalBlocker(self.shared_playlist):
             existing = [(self.shared_playlist.itemText(i), self.shared_playlist.itemData(i),
@@ -104,19 +110,21 @@ class SharedActions:
                     for i in range(self.proxy.rowCount()) if self.proxy_row(i)['path']]
 
         # Each track occupies its earliest numbered playlist, with unassigned tracks last.
-        owners = {}
-        for pid, playlist in sorted(self.view_store.playlists.items(), key=lambda item: (item[1]['number'], item[0])):
-            for digest in playlist['members']:
-                owners.setdefault(digest, (playlist['number'], pid))
-        tail = (1 + max((p['number'] for p in self.view_store.playlists.values()), default=0), '')
+        shared = self.is_shared_view()
+        playlists = self.view_store.playlists if shared else audio_groups(self.view_store)
+        numbers = {key: playlist['number'] for key, playlist in playlists.items()}
+        tail = (1 + max(numbers.values(), default=0), '' if shared else UNASSIGNED_PLAYLIST)
+        def owner(i):
+            return min(((numbers[pid], pid) for pid, _, _ in self.model.rows[i].get('playlists', ()) if pid in numbers),
+                       default=tail)
         rows = [i for i, row in enumerate(self.model.rows) if row['path'] and self.proxy.matches_audio(row)]
         rows.sort(key=self.playback_sort_value, reverse=self.proxy.sortOrder() == Qt.SortOrder.DescendingOrder)
-        rows.sort(key=lambda i: owners.get(self.model.rows[i]['id'], tail))
-        return [(i, owners.get(self.model.rows[i]['id'], tail)[1]) for i in rows]
+        owned = sorted(((owner(i), i) for i in rows), key=lambda entry: entry[0])
+        return [(i, placement[1]) for placement, i in owned]
 
     def follow_shared_playback_playlist(self, playlist, row):
         current = self.shared_playlist.currentData() or ''
-        if playlist != current and not any(pid == current for pid, _, _ in self.model.rows[row]['playlists']):
+        if playlist != current and not any(pid == current for pid, _, _ in self.model.rows[row].get('playlists', ())):
             self.shared_playlist.setCurrentIndex(max(0, self.shared_playlist.findData(playlist)))
 
     def shared_context_menu(self, menu, point, paths):
@@ -348,7 +356,10 @@ class SharedActions:
 
     def shared_playlist_menu(self, point):
         key = self.shared_playlist.currentData()
-        if not key or not self.is_shared_view():
+        if not key:
+            return
+        if not self.is_shared_view():
+            self.group_context_menu({'group_id': '' if key == UNASSIGNED_PLAYLIST else key}, point)
             return
         menu = QMenu(self)
         menu.addAction(tr('编辑歌单'), lambda: self.edit_shared_playlist(key))
@@ -362,11 +373,7 @@ class SharedActions:
         if not self.is_shared_view() or self.group_edit_busy():
             return
         current = view.playlists.get(key)
-        dialog = GroupDialog(current, self)
-        dialog.setWindowTitle(tr('编辑歌单' if key else '添加歌单'))
-        dialog.name.setPlaceholderText(tr('输入歌单名称'))
-        dialog.layout().labelForField(dialog.number).setText(tr('歌单编号'))
-        dialog.number.setToolTip(tr('数字键 1–9、0 对应歌单 1–10。'))
+        dialog = GroupDialog(current, self, playlist=True)
         selected = self.shared_ids() if key is None else []
         if dialog.exec() != QDialog.DialogCode.Accepted:
             dialog.deleteLater()
@@ -520,16 +527,11 @@ class SharedActions:
             if not accepted:
                 return
 
-        if clipboard:
-            target = self.profile / 'clipboard-exports'
-        else:
-            known_folder = options['directory']
-            if not known_folder or not Path(known_folder).is_dir():
-                known_folder = QFileDialog.getExistingDirectory(self, tr('选择导出目录'), known_folder or self.documents)
-                if not known_folder:
-                    return
-            target = Path(known_folder)
-            options['directory'] = known_folder
+        if not clipboard:
+            target = self.transfer_destination(options['directory'])
+            if not target:
+                return
+            options['directory'] = str(target)
         if getattr(self.settings, field) != options:
             setattr(self.settings, field, options)
             self.save_preferences()
@@ -538,18 +540,18 @@ class SharedActions:
         style = options['names']
         metadata_source = self.settings.shared_appearance if options['source'] == 'appearance' else options['source']
         def work(cancelled):
-            if clipboard:
-                target.mkdir(parents=True, exist_ok=True)
+            destination = self.clipboard_exports.destination() if clipboard else target
             context = view
             if not view.key and policy['fields']:
                 context = type(library)(library.root.parent, metadata_source).view()
                 # The metadata source is independent of the user's display naming choice.
                 context.display_names = view.display_names
-            return library.export(context, records, target, style, policy, cancelled)
+            return library.export(context, records, destination, style, policy, cancelled)
         def done(result):
             paths, warnings = result
             if clipboard:
-                self.copy_archive_files(paths)
+                if not self.close_pending:
+                    self.copy_archive_files(paths)
             else:
                 self.status_label.setText(tr('已另存为 {0} 个音频到：{1}', len(paths), Path(paths[0]).parent))
             for warning in warnings[:20]:

@@ -65,22 +65,15 @@ def check_version212(app, wait, root, report):
             window.create_group()
             wait(lambda: not window.library_busy and not window.io_task)
         group = next(iter(audio_groups(window.view_store)))
-        assert not store.records[0].group_id
-        window.source_clicked(window.source_proxy.index(1, 0))
-        window.move_to_group(group)
-        wait(lambda: not window.library_busy and not window.io_task)
+        assert store.records[0].playlist_ids == [group]
         path = str(store.folder / store.records[0].filename)
+        window.shared_playlist.setCurrentIndex(window.shared_playlist.findData(group))
         for sort_order in (Qt.SortOrder.AscendingOrder, Qt.SortOrder.DescendingOrder):
             window.table.sortByColumn(3, sort_order)
-            assert window.proxy_row(0)['group_header']
-            assert window.proxy_row(0)['group_id'] == group and window.proxy_row(1)['path'] == path
-        header = window.proxy.index(0, 0)
-        QTest.mouseClick(window.table.viewport(), Qt.MouseButton.LeftButton,
-                         pos=window.table.visualRect(header).center())
-        assert window.proxy.rowCount() == 2
+            assert window.proxy.rowCount() == 1 and window.proxy_row(0)['path'] == path
         assert len(window.transfer_records(False, group_id=group)) == 1
         window.source_clicked(window.source_proxy.index(1, 0))
-        assert not window.proxy.group_collapsed(group) and window.selected_paths() == [path]
+        assert window.selected_paths() == [path]
         window.grab().save(str(report.with_name(report.stem + '-v212-groups.png')))
 
         window.select_session(store.folder)

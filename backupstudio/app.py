@@ -15,13 +15,13 @@ import html
 import hashlib
 from threading import BoundedSemaphore
 
-from PySide6.QtCore import Qt, QEvent, QSignalBlocker, QThread, Signal, QTimer, QStandardPaths, QItemSelectionModel, QItemSelection, QUrl, QSize
-from PySide6.QtGui import QAction, QKeySequence, QPixmap, QDesktopServices
+from PySide6.QtCore import Qt, QEvent, QSignalBlocker, QThread, Signal, QTimer, QStandardPaths, QItemSelectionModel, QItemSelection, QUrl, QSize, QPointF
+from PySide6.QtGui import QAction, QKeySequence, QPixmap, QDesktopServices, QWheelEvent
 from PySide6.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
     QLabel, QPushButton, QFrame, QLineEdit, QComboBox, QTableView, QAbstractItemView,
     QHeaderView, QSplitter, QTabWidget, QStackedWidget, QPlainTextEdit, QSlider,
     QMenu, QFileDialog, QMessageBox, QDialog, QFormLayout, QSpinBox, QCheckBox,
-    QDialogButtonBox, QSizePolicy, QTextBrowser, QScrollArea)
+    QDialogButtonBox, QSizePolicy, QTextBrowser, QScrollArea, QAbstractSpinBox, QTabBar)
 from .config import Settings
 from . import __version__
 from .storage import SessionStore, copy_export, atomic_json
@@ -29,8 +29,10 @@ from .catalog import BackupEngine, browse_session, list_sessions, rebuild_index,
 from .audio import AudioPlayer, waveform
 from .audio_details import AudioDetailsActions
 from .platforms import copy_files, flush_clipboard, open_external, reveal_file
+from .clipboard_cache import ClipboardExports
 from .widgets import FileModel, FileFilter, FileTable, SourceTable, RowWaveDelegate, Waveform, duration_text, size_text, decode_cover
 from .experience import ExperienceArchive, LANGUAGES, SIDECARS, read_experience, repair_folder_icon
+from .experience_retry import requested_fields, retry_state
 from .experience_network import ExperienceClient
 from .cache import AudioCache
 from .history import HistoryDialog, history_entries
@@ -40,9 +42,9 @@ from .file_options import policy, hide_auxiliary
 from .customization import CustomizationQueue
 from .residual import ResidualMonitor, roblox_running
 from .history_loader import basic_entry
-from .metadata_ui import TagOptions
+from .metadata_ui import ArchiveTransferPreferences, TagOptions
 from .transfer_ui import TransferActions
-from .groups_ui import GroupActions, audio_groups, group_rows
+from .groups_ui import GroupActions, UNASSIGNED_PLAYLIST, audio_groups, playlist_colors
 from .media_controls import MediaControls
 from .naming import NAMING_MODES
 from .library import LibraryManager
@@ -113,7 +115,8 @@ class SettingsDialog(QDialog):
     def __init__(self, settings, parent=None):
         super().__init__(parent)
         self.setWindowTitle(tr('设置'))
-        self.resize(640, 500)
+        available = self.screen().availableGeometry()
+        self.resize(min(1000, available.width() - 32), min(700, available.height() - 40))
         layout = QVBoxLayout(self)
         form = QFormLayout()
         self.source = QLineEdit(settings.source)
@@ -147,10 +150,14 @@ class SettingsDialog(QDialog):
         self.shared_appearance.setCurrentIndex(max(0, self.shared_appearance.findData(settings.shared_appearance)))
         form.addRow(tr('所有音频显示方式'), self.shared_appearance)
         self.shared_playlist_priority = QComboBox()
+        self.archive_playlist_priority = QComboBox()
         for title, value in (('编号越小越优先', 'small'), ('编号越大越优先', 'large')):
             self.shared_playlist_priority.addItem(tr(title), value)
+            self.archive_playlist_priority.addItem(tr(title), value)
         self.shared_playlist_priority.setCurrentIndex(max(0, self.shared_playlist_priority.findData(settings.shared_playlist_color_priority)))
+        self.archive_playlist_priority.setCurrentIndex(max(0, self.archive_playlist_priority.findData(settings.archive_playlist_color_priority)))
         form.addRow(tr('歌单颜色优先级'), self.shared_playlist_priority)
+        form.addRow(tr('歌单颜色优先级'), self.archive_playlist_priority)
         self.layout_hint = QLabel(tr('切换只影响之后的备份；体验分类需要开启本地体验检测。'))
         self.layout_hint.setWordWrap(True); form.addRow(self.layout_hint)
         self.restore_enabled = QCheckBox(tr('为体验库创建回退版本'))
@@ -189,6 +196,7 @@ class SettingsDialog(QDialog):
         form.addRow(tr('历史加载范围'), self.history_days)
         pages = QTabWidget()
         pages.setUsesScrollButtons(True)
+        pages.tabBar().setExpanding(False)
         basic = QWidget()
         basic.setLayout(form)
         pages.addTab(basic, tr('备份'))
@@ -210,7 +218,7 @@ class SettingsDialog(QDialog):
             automatic.setEnabled(api.isChecked())
             api.toggled.connect(automatic.setEnabled)
             exp_form.addRow(automatic)
-        refresh_hint = QLabel(tr('关闭自动更新后保留已保存的资料，可用“重新获取”手动更新。体验 ID 继续随进入记录更新。'))
+        refresh_hint = QLabel(tr('自动更新只用于已有资料。对应 API 开启时，缺少的体验信息与封面仍会自动获取。体验 ID 随进入记录更新。'))
         refresh_hint.setWordWrap(True)
         exp_form.addRow(refresh_hint)
         self.update_auto = QCheckBox(tr('随体验资料更新自动应用文件修改'))
@@ -247,6 +255,22 @@ class SettingsDialog(QDialog):
         self.retry_seconds.setEnabled(self.auto_retry.isChecked())
         self.auto_retry.toggled.connect(self.retry_seconds.setEnabled)
         exp_form.addRow(tr('失败后等待'), self.retry_seconds)
+        self.retry_limit = QSpinBox()
+        self.retry_limit.setRange(0, 50)
+        self.retry_limit.setValue(settings.experience_retry_limit)
+        exp_form.addRow(tr('最多重试次数'), self.retry_limit)
+        self.retry_reset = QComboBox()
+        for label, value in (('不重置（直到手动）', 'manual'), ('每次进入会话', 'visit'),
+                             ('每 1 小时', 'hour'), ('每 24 小时', 'day')):
+            self.retry_reset.addItem(tr(label), value)
+        self.retry_reset.setCurrentIndex(max(0, self.retry_reset.findData(settings.experience_retry_reset)))
+        exp_form.addRow(tr('重试次数重置'), self.retry_reset)
+        for control in (self.retry_limit, self.retry_reset):
+            control.setEnabled(self.auto_retry.isChecked())
+            self.auto_retry.toggled.connect(control.setEnabled)
+        retry_hint = QLabel(tr('重试次数不含首次请求。按时间重置从最近一次失败算起，“重新获取”会立即重置。'))
+        retry_hint.setWordWrap(True)
+        exp_form.addRow(retry_hint)
         exp_hint = QLabel(tr('建议 15 秒；服务器限流时会等得更久。语言是请求偏好，实际内容由 Roblox 决定。\n更改语言用于之后的请求；已有会话可用“重新获取”更新。'))
         exp_hint.setWordWrap(True)
         exp_hint.setObjectName("muted")
@@ -302,6 +326,9 @@ class SettingsDialog(QDialog):
             choice = QComboBox(); choice.addItem(tr('按可见区域加载'), 'visible'); choice.addItem(tr('完全加载当前会话'), 'all')
             choice.setCurrentIndex(max(0, choice.findData(getattr(settings, key))))
             setattr(self, key, choice); performance_form.addRow(tr(label), choice)
+        self.experience_cover_fallback = QCheckBox(tr('音频没有封面时显示体验封面'))
+        self.experience_cover_fallback.setChecked(settings.experience_cover_fallback)
+        performance_form.addRow(self.experience_cover_fallback)
         self.memory_playback = QCheckBox(tr('将当前会话载入内存以快速试听'))
         self.memory_playback.setChecked(settings.memory_playback); performance_form.addRow(self.memory_playback)
         self.memory_limit_mb = QSpinBox(); self.memory_limit_mb.setRange(64, 4096); self.memory_limit_mb.setSuffix(' MB')
@@ -345,13 +372,27 @@ class SettingsDialog(QDialog):
         self.metadata_enabled = tag_choices.enabled
         self.tag_fields = tag_choices.fields
         self.comment_boxes = tag_choices.comment_boxes
-        tags_hint = QLabel(tr('支持 MP3、Ogg Vorbis / Opus，仅修改新备份副本，不改 Roblox 源文件。\n命名中的歌名始终保留原歌曲名；缺少体验资料的字段等获取成功后补写。\n已有备份不会因更改设置而批量重写。'))
+        tags_hint = QLabel(tr('启用后，程序会在备份完成后自动写入所选元数据。需要体验资料的字段会在资料可用后补写。\n支持 MP3、Ogg Vorbis / Opus，仅修改新备份副本。'))
         tags_hint.setWordWrap(True)
         tags_form.addRow(tags_hint)
         comment_hint = QLabel(tr('注释字段标签使用备份时的界面语言，名称和描述保留 API 返回的语言。\n仅补充空缺会保留已有注释；覆盖会替换整条注释。所有子项未选中时不清空注释。\n已确定的 ID 可先写入，名称与描述获取成功后补全。右键音频可查看完整注释。'))
         comment_hint.setWordWrap(True)
         tags_form.addRow(comment_hint)
         pages.addTab(tags, tr('元数据'))
+        archive_transfer = QTabWidget()
+        archive_copy = QWidget()
+        archive_copy_layout = QVBoxLayout(archive_copy)
+        self.advanced_copy = QCheckBox(tr('启用高级复制'))
+        self.advanced_copy.setChecked(settings.advanced_copy)
+        self.archive_copy_preferences = ArchiveTransferPreferences(settings, clipboard=True)
+        self.archive_copy_preferences.setEnabled(settings.advanced_copy)
+        self.advanced_copy.toggled.connect(self.archive_copy_preferences.setEnabled)
+        archive_copy_layout.addWidget(self.advanced_copy)
+        archive_copy_layout.addWidget(self.archive_copy_preferences, 1)
+        self.archive_export_preferences = ArchiveTransferPreferences(settings, clipboard=False)
+        archive_transfer.addTab(archive_copy, tr('复制'))
+        archive_transfer.addTab(self.archive_export_preferences, tr('导出'))
+        archive_transfer_tab = pages.addTab(archive_transfer, tr('复制与导出'))
         transfer_page = QTabWidget()
         self.shared_copy_preferences = SharedTransferPreferences(settings, True)
         self.shared_export_preferences = SharedTransferPreferences(settings, False)
@@ -363,7 +404,9 @@ class SettingsDialog(QDialog):
             shared = self.backup_layout.currentData() == 'shared'
             form.setRowVisible(self.shared_appearance, shared)
             form.setRowVisible(self.shared_playlist_priority, shared)
+            form.setRowVisible(self.archive_playlist_priority, not shared)
             pages.setTabVisible(shared_transfer_tab, shared)
+            pages.setTabVisible(archive_transfer_tab, not shared)
             for widget in (self.restore_enabled, self.restore_count, restore_hint):
                 form.setRowVisible(widget, not shared)
             for index in restricted_tabs:
@@ -396,6 +439,25 @@ class SettingsDialog(QDialog):
         buttons.accepted.connect(self.accept)
         buttons.rejected.connect(self.reject)
         layout.addWidget(buttons)
+        for control_type in (QComboBox, QAbstractSpinBox, QSlider, QTabBar):
+            for control in self.findChildren(control_type):
+                control.installEventFilter(self)
+
+    def eventFilter(self, watched, event):
+        if event.type() == QEvent.Type.Wheel and isinstance(watched, (QComboBox, QAbstractSpinBox, QSlider, QTabBar)):
+            area = watched.parentWidget()
+            while area and not isinstance(area, QScrollArea):
+                area = area.parentWidget()
+            if area:
+                viewport = area.viewport()
+                position = viewport.mapFromGlobal(event.globalPosition().toPoint())
+                forwarded = QWheelEvent(QPointF(position), event.globalPosition(), event.pixelDelta(), event.angleDelta(),
+                                        event.buttons(), event.modifiers(), event.phase(), event.inverted(),
+                                        event.source(), event.pointingDevice())
+                QApplication.sendEvent(viewport, forwarded)
+            event.accept()
+            return True
+        return super().eventFilter(watched, event)
 
     def accept(self):
         if self.backup_layout.currentData() in ('experience', 'shared') and not self.experience_enabled.isChecked():
@@ -502,7 +564,16 @@ class MainWindow(AudioDetailsActions, SharedActions, GroupActions, ManualNamingA
         self.current_cache_path = None
         self.current_audio_key = None
         self.current_art_key = None
+        self.cover_generation = 0
+        self.archive_cover_stamp = None
         self.copied_paths = ()
+        self.clipboard_exports = ClipboardExports(self.profile)
+        QApplication.clipboard().dataChanged.connect(self.update_clipboard_references)
+        self.clipboard_prune_timer = QTimer(self)
+        self.clipboard_prune_timer.setInterval(60_000)
+        self.clipboard_prune_timer.timeout.connect(self.prune_clipboard_exports)
+        self.clipboard_prune_timer.start()
+        QTimer.singleShot(0, self.prune_clipboard_exports)
         self.wave_token = 0
         self.last_clicked = (None, 0)
         self.last_error = ""
@@ -649,7 +720,7 @@ class MainWindow(AudioDetailsActions, SharedActions, GroupActions, ManualNamingA
         self.residual_button.clicked.connect(self.show_residuals)
         self.residual_button.hide()
         backup_heading.addWidget(self.residual_button)
-        self.add_group_button = QPushButton(tr('添加分组'))
+        self.add_group_button = QPushButton(tr('添加歌单'))
         self.add_group_button.setStyleSheet('QPushButton { padding: 3px 9px; }')
         self.add_group_button.clicked.connect(lambda: self.edit_shared_playlist() if self.is_shared_view() else self.create_group())
         backup_heading.addWidget(self.add_group_button)
@@ -1049,8 +1120,11 @@ class MainWindow(AudioDetailsActions, SharedActions, GroupActions, ManualNamingA
         if not pending:
             self.schedule_preview_retry('cover', keys, self.cover_timer)
             return
+        include_fallback = self.settings.experience_cover_fallback
+        generation = self.cover_generation
         def action(cancelled):
             results = []
+            experience_images = {}
             for key in pending:
                 if cancelled():
                     break
@@ -1062,34 +1136,34 @@ class MainWindow(AudioDetailsActions, SharedActions, GroupActions, ManualNamingA
                 except InterruptedError:
                     break
                 except OSError:
-                    results.append((key, None, None)); continue
+                    results.append((key, None)); continue
                 except ValueError:
                     cover = b""
                 pixels = 192 if key == active_key else 84
                 image = decode_cover(cover, pixels=pixels)
-                art = image
-                fallback = row.get('experience_cover') if image.isNull() else None
-                if not row.get('shared') and key == active_key and image.isNull():
-                    fallback = Path(row['path']).with_name('experience.png')
-                if fallback:
-                    try:
-                        with Path(fallback).open('rb') as stream:
-                            data = stream.read(8 * 1024 * 1024 + 1)
-                        if len(data) <= 8 * 1024 * 1024:
-                            artwork = decode_cover(data, pixels=pixels)
-                            if not artwork.isNull():
-                                art = artwork
-                                if row.get('shared'):
-                                    image = artwork
-                    except OSError:
-                        pass
-                results.append((key, image, art))
+                if image.isNull() and include_fallback:
+                    fallback = row.get('experience_cover') if row.get('shared') else str(Path(row['path']).with_name('experience.png'))
+                    if fallback:
+                        cache_key = fallback, pixels
+                        if cache_key not in experience_images:
+                            try:
+                                with Path(fallback).open('rb') as stream:
+                                    data = stream.read(8 * 1024 * 1024 + 1)
+                                experience_images[cache_key] = decode_cover(data, pixels=pixels) if len(data) <= 8 * 1024 * 1024 else None
+                            except OSError:
+                                experience_images[cache_key] = None
+                        artwork = experience_images[cache_key]
+                        if artwork is not None and not artwork.isNull():
+                            image = artwork
+                results.append((key, image))
             return results
         task = Task(action, self)
         self.cover_task = task
         def accept(results):
-            completed = [(key, image) for key, image, _ in results if image is not None]
-            for key, image, _ in results:
+            if generation != self.cover_generation:
+                return
+            completed = [(key, image) for key, image in results if image is not None]
+            for key, image in results:
                 if image is None:
                     self.preview_retry['cover', key] = time.monotonic() + 5
                 else:
@@ -1097,14 +1171,24 @@ class MainWindow(AudioDetailsActions, SharedActions, GroupActions, ManualNamingA
             self.model.set_covers(completed)
             current = next((r for r in self.model.rows if self.current_path and r['path'] == self.current_path), None)
             current_key = self.model.cover_key(current) if current else None
-            for key, image, art in results:
+            for key, image in results:
                 if image is not None and key == active_key == current_key:
                     self.current_art_key = key
-                    self.set_playing_artwork(QPixmap.fromImage(art))
+                    self.set_playing_artwork(QPixmap.fromImage(image))
         task.result.connect(accept)
         task.error.connect(self.log)
         task.finished.connect(self.covers_finished)
         task.start()
+
+    def invalidate_artwork(self):
+        self.cover_generation += 1
+        self.current_art_key = None
+        self.model.covers.clear()
+        self.preview_retry = {entry: due for entry, due in self.preview_retry.items() if entry[0] != 'cover'}
+        if self.model.rows:
+            last = self.model.index(len(self.model.rows) - 1, self.model.columnCount() - 1)
+            self.model.dataChanged.emit(self.model.index(0, 0), last, [Qt.ItemDataRole.DecorationRole])
+        self.schedule_covers()
 
     def covers_finished(self):
         task, self.cover_task = self.cover_task, None
@@ -1224,9 +1308,7 @@ class MainWindow(AudioDetailsActions, SharedActions, GroupActions, ManualNamingA
             protected = self.audio_cache.pending_folders()
         except (OSError, ValueError, KeyError, TypeError):
             protected = {entry["store"].folder for entry in engine.experience.entries.values()}
-        pending_rename = any((entry['data'].get('name') or entry['data'].get('universe_id')) and not entry["data"].get("decorated")
-                             and (not entry["data"].get("decoration_error") or self.settings.experience_auto_retry)
-                             and entry["store"].folder not in protected and entry.get("decorate_due", 0) <= time.monotonic()
+        pending_rename = any(engine.experience.decoration_ready(entry, protected)
                              for entry in engine.experience.entries.values())
         if not engine.shared and self.settings.experience_enabled and can_rename and pending_rename:
             self.scan_renaming = True
@@ -1442,10 +1524,13 @@ class MainWindow(AudioDetailsActions, SharedActions, GroupActions, ManualNamingA
                 self.view_store.records.extend(payload)
                 self.update_backup_time(self.view_store, payload)
                 rows = []
+                playlists = audio_groups(self.view_store)
+                large_first = self.settings.archive_playlist_color_priority == 'large'
                 for record in payload:
                     row_indices[record.id] = len(self.model.rows) + len(rows)
                     row = {key: value for key, value in vars(record).items() if key not in ('options', 'customized', 'comment_state')}
                     row.update(name=record.filename, path=str(folder / record.filename), stable_id=(self.view_store.session_id, record.id))
+                    row['playlists'] = playlist_colors(record, playlists, large_first)
                     rows.append(row)
                 self.model.append_rows(rows)
                 self.sync_performance_scope()
@@ -1476,7 +1561,7 @@ class MainWindow(AudioDetailsActions, SharedActions, GroupActions, ManualNamingA
                     def register(_):
                         current = self.engine.store if self.engine.store and self.engine.store.session_id == loaded.session_id else SessionStore(loaded.folder).load()
                         info = read_experience(current)
-                        self.engine.experience.entries.setdefault(current.session_id, dict(store=current, data=info, due=0, inflight=False))
+                        self.engine.experience.entries.setdefault(current.session_id, dict(store=current, data=info, inflight=False))
                         return self.engine.experience.jobs()
                     self.run_io(register, self.experience_client.offer, tr('检查体验资料缓存…'), foreground=False)
             if self.close_pending:
@@ -1731,6 +1816,8 @@ class MainWindow(AudioDetailsActions, SharedActions, GroupActions, ManualNamingA
                 self.memory_task.requestInterruption()
         rows = []
         shared = self.is_shared_view()
+        archive_playlists = audio_groups(store) if not shared else {}
+        large_first = self.settings.archive_playlist_color_priority == 'large'
         members = defaultdict(list)
         if shared:
             priority = -1 if self.settings.shared_playlist_color_priority == 'large' else 1
@@ -1749,9 +1836,11 @@ class MainWindow(AudioDetailsActions, SharedActions, GroupActions, ManualNamingA
                     row.update(name=store.display_names[record.id], shared=True,
                                experience_cover=str(cover), experience_cover_revision=revision,
                                shared_name_order=store.name_order[record.id], playlists=members[record.id])
+                else:
+                    row['playlists'] = playlist_colors(record, archive_playlists, large_first)
                 rows.append(row)
-        self.sync_shared_playlists(store if shared else None)
-        self.model.update_rows(rows if self.browse_task or shared else rows + group_rows(store, rows))
+        self.sync_shared_playlists(store)
+        self.model.update_rows(rows)
         if shared and self.current_path:
             playing = next((row for row in rows if row['path'] == self.current_path), None)
             if playing is not None:
@@ -1802,6 +1891,17 @@ class MainWindow(AudioDetailsActions, SharedActions, GroupActions, ManualNamingA
         data = read_experience(store)
         self.experience_retry.setEnabled(bool(data.get("place_id")) and self.settings.experience_enabled and (self.settings.api_info or self.settings.api_cover))
         shared = self.is_shared_view()
+        if not shared and self.settings.experience_cover_fallback:
+            stamp = None
+            if store:
+                try:
+                    cover = (store.folder / 'experience.png').stat()
+                    stamp = store.session_id, cover.st_mtime_ns, cover.st_size
+                except OSError:
+                    pass
+            if stamp != self.archive_cover_stamp:
+                self.archive_cover_stamp = stamp
+                self.invalidate_artwork()
         if shared and store.visit_id:
             data = data | store.visit_identity
         folder = store.experience_folder if shared else store.folder if store else None
@@ -1828,20 +1928,26 @@ class MainWindow(AudioDetailsActions, SharedActions, GroupActions, ManualNamingA
         parts.append(f"<table cellspacing='0' cellpadding='2'><tr>{image_tag}<td><b>{esc(data.get('name') or tr('等待体验信息'))}</b><br><br>{(tr('历史会话') if self.history_folder or self.shared_history is not None else tr('当前备份会话'))}</td></tr></table>")
         parts.append(tr('<p>Place ID：{0}<br>Universe ID：{1}<br>服务器 ID：<br>{2}</p>', esc(data.get('place_id')), esc(data.get('universe_id')), esc(data.get('server_id'))))
         status = data.get("status")
-        automatic = ((self.settings.api_info and self.settings.auto_update_info)
-                     or (self.settings.api_cover and self.settings.auto_update_cover))
+        now = time.time()
+        pending = requested_fields(self.settings, data, folder, now)
         if not self.settings.api_info and not self.settings.api_cover:
             parts.append(tr('<p>API 获取已关闭；本地体验检测和音频备份继续。</p>'))
-        elif status == "error":
-            parts.append(tr('<p>获取失败：{0}<br>', esc(data.get('error'))) +
-                         (tr('自动重试已开启（间隔 {0} 秒，限流时延长）。', self.settings.experience_retry_seconds) if automatic and self.settings.experience_auto_retry and self.settings.experience_enabled else tr('可手动重新获取。')) + "</p>")
-        elif not automatic:
-            parts.append(tr('<p>自动更新已关闭，可手动重新获取体验资料。</p>'))
-        elif status == "ready":
-            parts.append(tr('<p>体验信息已保存。</p>') if data.get("decorated") else tr('<p>封面已保存，目录名称与图标将在后台更新，缓存试听可继续。</p>'))
-        elif data.get("place_id"):
-            parts.append(tr('<p>正在等待获取体验详情与方形封面…</p>'))
-        else:
+        if status == 'error':
+            reason = data.get('error') or tr('这个旧会话未记录具体失败原因')
+            parts.append(tr('<p>获取失败：{0}</p>', html.escape(str(reason)).replace('\n', '<br>')))
+            counts = [retry_state(self.settings, data, field, now)[0] for field in pending]
+            if self.settings.experience_auto_retry and counts:
+                if min(counts) > self.settings.experience_retry_limit:
+                    parts.append(tr('<p>已达到自动重试上限（{0} 次）。可手动重新获取。</p>', self.settings.experience_retry_limit))
+                else:
+                    parts.append(tr('<p>自动重试间隔为 {0} 秒，限流时会延长。</p>', self.settings.experience_retry_seconds))
+            elif self.settings.api_info or self.settings.api_cover:
+                parts.append(tr('<p>可手动重新获取。</p>'))
+        elif pending:
+            parts.append(tr('<p>等待获取缺少或已过期的体验资料…</p>'))
+        elif status == 'ready':
+            parts.append(tr('<p>体验信息已保存。</p>'))
+        elif not data.get('place_id') and (self.settings.api_info or self.settings.api_cover):
             parts.append(tr('<p>此会话尚无可靠的体验记录；不会用其他游戏的信息补写。</p>'))
         if data.get("decoration_error"):
             parts.append(tr('<p>目录更新待重试：{0}</p>', esc(data['decoration_error'])))
@@ -1898,7 +2004,7 @@ class MainWindow(AudioDetailsActions, SharedActions, GroupActions, ManualNamingA
     def apply_filter(self, *_):
         if not hasattr(self, "proxy"):
             return
-        playlist = (self.shared_playlist.currentData() or '') if self.is_shared_view() else ''
+        playlist = self.shared_playlist.currentData() or ''
         self.proxy.apply(self.search.text(), self.format_combo.currentText(), playlist)
         self.empty_label.setVisible(self.proxy.rowCount() == 0)
         self.empty_label.setText(tr('没有匹配的音频') if self.model.rows else tr('尚无备份音频 · 等待缓存出现，或选择历史会话'))
@@ -1938,7 +2044,6 @@ class MainWindow(AudioDetailsActions, SharedActions, GroupActions, ManualNamingA
         shared = self.is_shared_view()
         self.shared_import_action.setVisible(self.engine.shared is not None)
         self.shared_import_details_action.setVisible(self.engine.shared is not None)
-        self.add_group_button.setText(tr('添加歌单' if shared else '添加分组'))
         self.add_group_button.setEnabled(bool(self.view_store and not self.group_edit_busy()))
         for action in self.legacy_more:
             action.setVisible(not shared)
@@ -2014,9 +2119,10 @@ class MainWindow(AudioDetailsActions, SharedActions, GroupActions, ManualNamingA
             self.table.clearSelection()
             return
         i, row = match
-        group_id = row.get('group_id', '')
-        if self.proxy.group_collapsed(group_id):
-            self.toggle_group(group_id)
+        selected = self.shared_playlist.currentData()
+        memberships = {pid for pid, _, _ in row.get('playlists', ())}
+        if selected and selected not in (memberships or {UNASSIGNED_PLAYLIST}):
+            self.shared_playlist.setCurrentIndex(0)
         index = self.proxy.mapFromSource(self.model.index(i, 0))
         if index.isValid():
             if self.compact:
@@ -2238,10 +2344,8 @@ class MainWindow(AudioDetailsActions, SharedActions, GroupActions, ManualNamingA
 
     def sync_play_modes(self):
         entries = [('播完停止', 'stop'), ('顺序播放', 'list'), ('单曲循环', 'one'), ('全部循环', 'all')]
-        if self.is_shared_view() and self.shared_playlist.currentData():
+        if self.shared_playlist.currentData():
             entries += [('歌单循环', 'group_loop'), ('歌单顺序', 'group_list')]
-        elif audio_groups(self.view_store) and not self.browse_task:
-            entries += [('组内循环', 'group_loop'), ('组内顺序', 'group_list')]
         mode = self.settings.play_mode
         if len(entries) == 4:
             mode = {'group_loop': 'all', 'group_list': 'list'}.get(mode, mode)
@@ -2264,31 +2368,12 @@ class MainWindow(AudioDetailsActions, SharedActions, GroupActions, ManualNamingA
         return value.casefold() if isinstance(value, str) else value
 
     def playback_order(self, mode):
-        if self.is_shared_view():
-            return [row for row, _ in self.shared_playback_entries(mode)]
-        if mode not in ('all', 'group_loop', 'group_list'):
-            return [self.proxy.mapToSource(self.proxy.index(i, 0)).row()
-                    for i in range(self.proxy.rowCount()) if self.proxy_row(i)['path']]
-
-        rows = self.model.rows
-        playlist = [i for i, row in enumerate(rows) if row['path']]
-        if mode in ('group_loop', 'group_list') and playlist:
-            anchor = self.current_path or next(iter(self.selected_paths()), None)
-            current = next((rows[i] for i in playlist if rows[i]['path'] == anchor), None)
-            if anchor and current is None:
-                return []
-            group = current.get('group_id', '') if current else min(
-                (rows[i] for i in playlist), key=lambda row: row.get('group_order', 0)).get('group_id', '')
-            playlist = [i for i in playlist if rows[i].get('group_id', '') == group]
-        playlist.sort(key=self.playback_sort_value, reverse=self.proxy.sortOrder() == Qt.SortOrder.DescendingOrder)
-        playlist.sort(key=lambda i: rows[i].get('group_order', 0))
-        return playlist
+        return [row for row, _ in self.shared_playback_entries(mode)]
 
     def play_neighbor(self, direction, wrap=True):
         mode = self.play_mode.currentData()
-        global_shared = self.is_shared_view() and mode in ('all', 'list')
-        entries = self.shared_playback_entries(mode) if global_shared else None
-        playlist = [row for row, _ in entries] if global_shared else self.playback_order(mode)
+        entries = self.shared_playback_entries(mode)
+        playlist = [row for row, _ in entries]
         if not playlist:
             return
         paths = [self.model.rows[i]['path'] for i in playlist]
@@ -2300,7 +2385,7 @@ class MainWindow(AudioDetailsActions, SharedActions, GroupActions, ManualNamingA
             return
         target %= len(paths)
         row = playlist[target]
-        if global_shared and self.shared_playlist.currentData():
+        if mode in ('all', 'list') and self.shared_playlist.currentData():
             self.follow_shared_playback_playlist(entries[target][1], row)
         group = self.model.rows[row].get('group_id', '')
         if self.proxy.group_collapsed(group):
@@ -2432,7 +2517,21 @@ class MainWindow(AudioDetailsActions, SharedActions, GroupActions, ManualNamingA
             return
         if self.is_shared_view():
             return self.shared_transfer(False, True)
+        if self.settings.advanced_copy:
+            return self.archive_transfer(clipboard=True)
         self.copy_archive_files(self.selected_paths())
+
+    def update_clipboard_references(self):
+        if self.close_pending or not self.clipboard_exports.root.is_dir():
+            return
+        mime = QApplication.clipboard().mimeData()
+        self.clipboard_exports.update([url.toLocalFile() for url in mime.urls() if url.isLocalFile()] if mime else [])
+
+    def prune_clipboard_exports(self):
+        if self.close_pending or self.io_task or self.io_queue or not self.clipboard_exports.root.is_dir():
+            return
+        self.update_clipboard_references()
+        self.run_io(self.clipboard_exports.prune, lambda _: None, self.status_label.text(), foreground=False)
 
     def copy_archive_files(self, paths):
         paths = tuple(map(str, paths))
@@ -2440,8 +2539,10 @@ class MainWindow(AudioDetailsActions, SharedActions, GroupActions, ManualNamingA
             copy_files(paths)
             self.copied_paths = paths
             self.status_label.setText(tr('已复制 {0} 个文件，可在资源管理器粘贴', len(paths)))
+            return True
         except Exception as exc:
             self.notify_error(str(exc))
+            return False
 
     def copy_paths(self):
         QApplication.clipboard().setText("\n".join(self.selected_paths()))
@@ -2526,12 +2627,17 @@ class MainWindow(AudioDetailsActions, SharedActions, GroupActions, ManualNamingA
                               scan_ms=dialog.interval.value(), auto_session=dialog.auto.isChecked(),
                               experience_enabled=dialog.experience_enabled.isChecked(),
                               experience_language=dialog.language.currentData(), roblox_logs=dialog.logs_path.text().strip(),
-                              experience_auto_retry=dialog.auto_retry.isChecked(), experience_retry_seconds=dialog.retry_seconds.value())
+                              experience_auto_retry=dialog.auto_retry.isChecked(), experience_retry_seconds=dialog.retry_seconds.value(),
+                              experience_retry_limit=dialog.retry_limit.value(), experience_retry_reset=dialog.retry_reset.currentData())
             updated.backup_layout = dialog.backup_layout.currentData()
             updated.shared_appearance = dialog.shared_appearance.currentData()
             updated.shared_playlist_color_priority = dialog.shared_playlist_priority.currentData()
+            updated.archive_playlist_color_priority = dialog.archive_playlist_priority.currentData()
             updated.shared_copy_options = dialog.shared_copy_preferences.options()
             updated.shared_export_options = dialog.shared_export_preferences.options()
+            updated.advanced_copy = dialog.advanced_copy.isChecked()
+            updated.archive_copy_options = dialog.archive_copy_preferences.options()
+            updated.archive_export_options = dialog.archive_export_preferences.options()
             updated.restore_enabled = dialog.restore_enabled.isChecked()
             updated.restore_count = dialog.restore_count.value()
             updated.api_info = dialog.api_info.isChecked(); updated.api_cover = dialog.api_cover.isChecked()
@@ -2545,6 +2651,7 @@ class MainWindow(AudioDetailsActions, SharedActions, GroupActions, ManualNamingA
                 setattr(updated, key, getattr(proxy, key))
             updated.waveform_loading = dialog.waveform_loading.currentData()
             updated.cover_loading = dialog.cover_loading.currentData()
+            updated.experience_cover_fallback = dialog.experience_cover_fallback.isChecked()
             updated.memory_playback = dialog.memory_playback.isChecked()
             updated.memory_limit_mb = dialog.memory_limit_mb.value()
             updated.audio_cache_mb = dialog.cache_mb.value()
@@ -2578,7 +2685,13 @@ class MainWindow(AudioDetailsActions, SharedActions, GroupActions, ManualNamingA
             return
         def accept(_):
             unchanged = (settings.source, settings.backup_root, settings.backup_layout) == (self.settings.source, self.settings.backup_root, self.settings.backup_layout)
+            fallback_changed = settings.experience_cover_fallback != self.settings.experience_cover_fallback
+            playlist_color_changed = settings.archive_playlist_color_priority != self.settings.archive_playlist_color_priority
             self.settings = settings
+            if fallback_changed:
+                self.archive_cover_stamp = None
+                self.invalidate_artwork()
+                self.set_playing_artwork(None)
             self.sync_play_modes()
             self.media_controls.failed = False
             self.memory_cache.configure(settings.memory_limit_mb)
@@ -2596,6 +2709,8 @@ class MainWindow(AudioDetailsActions, SharedActions, GroupActions, ManualNamingA
                 if self.engine.shared:
                     self.engine.shared.appearance = settings.shared_appearance
                     self.refresh_shared_view()
+                elif playlist_color_changed and not self.browse_task:
+                    self.display_store(self.view_store)
                 self.engine.auto_session = settings.auto_session
                 self.engine.experience.configure(replace(settings))
                 # Requests were cancelled even when only the retry interval changed.
@@ -2721,6 +2836,7 @@ class MainWindow(AudioDetailsActions, SharedActions, GroupActions, ManualNamingA
             self.history_dialog.close()
         self.timer.stop()
         self.diagnostic_timer.stop()
+        self.clipboard_prune_timer.stop()
         self.experience_timer.stop()
         self.experience_client.cancel()
         self.cover_timer.stop()

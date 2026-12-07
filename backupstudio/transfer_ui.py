@@ -3,6 +3,7 @@ from dataclasses import replace
 from pathlib import Path
 from PySide6.QtCore import QTimer
 from PySide6.QtWidgets import QDialog, QFileDialog
+from .config import archive_transfer_options
 from .i18n import tr
 from .storage import SessionStore
 from .metadata_ui import DetailedExportDialog, HistoryMetadataDialog, HistoryRenameDialog, MetadataRestoreDialog, JobDialog
@@ -10,6 +11,7 @@ from .exporting import export_bundle, export_quick, create_metadata_backup, supp
 from .naming import naming_plan
 from .renaming import rename_batch, save_names_before
 from .experience import read_experience
+from .shared_transfer_ui import metadata_policy
 
 
 def clone_record(record):
@@ -32,10 +34,10 @@ class TransferActions:
             self.notify_error(tr('请等待历史会话加载完成，或仅导出已选中的音频。'))
             return []
         if group_id is not None:
-            from .groups_ui import audio_groups
+            from .groups_ui import audio_groups, playlist_ids
             groups = audio_groups(self.view_store)
             return [clone_record(record) for record in self.view_store.records
-                    if (record.group_id if record.group_id in groups else '') == group_id]
+                    if (group_id in playlist_ids(record, groups) if group_id else not playlist_ids(record, groups))]
         selected = {self.proxy_row(index.row()).get('id') for index in self.table.selectionModel().selectedRows()}
         return [clone_record(record) for record in self.view_store.records if all_files or record.id in selected]
 
@@ -56,22 +58,49 @@ class TransferActions:
     def export_detailed(self, all_files=False, *, group_id=None):
         if self.is_shared_view():
             return self.shared_transfer(all_files, False)
+        self.archive_transfer(all_files, group_id=group_id)
+
+    def archive_transfer(self, all_files=False, *, group_id=None, clipboard=False):
         if self.export_task or getattr(self, 'export_pending', False) or self.metadata_job:
             self.notify_error(tr('请等待当前另存为或元数据任务结束。')); return
         records = self.transfer_records(all_files, group_id=group_id)
         if not records:
-            self.notify_error(tr('请先选择要另存为的音频。')); return
+            self.notify_error(tr('请先选择要复制的音频。' if clipboard else '请先选择要另存为的音频。')); return
         folder, sid = self.view_store.folder, self.view_store.session_id
         snapshots = [clone_record(record) for record in self.view_store.records]
-        dialog = DetailedExportDialog(self.settings, len(records), self.documents, self)
-        accepted = dialog.exec() == QDialog.DialogCode.Accepted
-        if not accepted:
-            dialog.deleteLater(); return
-        options, destination = dialog.options(), dialog.destination.text().strip()
-        dialog.deleteLater()
-        if not destination:
-            self.notify_error(tr('另存为目录不存在，请先选择有效目录。')); return
-        self.begin_export(folder, sid, snapshots, records, destination, options)
+        field = 'archive_copy_options' if clipboard else 'archive_export_options'
+        options = archive_transfer_options(getattr(self.settings, field), self.settings.filename_mode, clipboard=clipboard)
+        if not options['skip_dialog']:
+            args = self.settings, len(records), self.documents, self
+            dialog = DetailedExportDialog(*args, clipboard=True) if clipboard else DetailedExportDialog(*args)
+            accepted = dialog.exec() == QDialog.DialogCode.Accepted
+            if accepted:
+                options = dialog.options()
+            dialog.deleteLater()
+            if not accepted:
+                return
+        if clipboard:
+            destination = self.clipboard_exports.root
+        else:
+            destination = self.transfer_destination(options['directory'])
+            if not destination:
+                return
+            options['directory'] = str(destination)
+        if getattr(self.settings, field) != options:
+            setattr(self.settings, field, options)
+            self.save_preferences()
+        self.begin_export(folder, sid, snapshots, records, destination, options | {'tags': metadata_policy(options)},
+                          clipboard=clipboard)
+
+    def transfer_destination(self, preferred):
+        if not preferred or not Path(preferred).is_dir() or self.clipboard_exports.owns_path(preferred):
+            preferred = QFileDialog.getExistingDirectory(self, tr('选择导出目录'), self.documents)
+            if not preferred:
+                return None
+        if self.clipboard_exports.owns_path(preferred):
+            self.notify_error(tr('请选择复制缓存之外的导出目录。'))
+            return None
+        return Path(preferred)
 
     def export_files(self, all_files=False, *, group_id=None):
         if self.is_shared_view():
@@ -93,15 +122,19 @@ class TransferActions:
             destination = QFileDialog.getExistingDirectory(self, tr('选择导出目录'), self.documents)
             if not destination:
                 return
+        if self.clipboard_exports.owns_path(destination):
+            self.notify_error(tr('请选择复制缓存之外的导出目录。'))
+            return
         self.begin_export(folder, sid, snapshots, records, destination, None, single)
 
-    def begin_export(self, folder, sid, snapshots, records, destination, options=None, single=None):
+    def begin_export(self, folder, sid, snapshots, records, destination, options=None, single=None, *, clipboard=False):
         self.export_pending, stopped = True, [False]
         def cancel():
             stopped[0] = True
             if self.export_task:
                 self.export_task.requestInterruption()
-        progress = JobDialog(tr('详细另存为') if options is not None else tr('快速另存为'), len(records), cancel, self)
+        title = '高级复制音频' if clipboard else '详细另存为' if options is not None else '快速另存为'
+        progress = JobDialog(tr(title), len(records), cancel, self)
         self.export_progress = progress; progress.show()
         def prepare(_):
             try:
@@ -132,12 +165,20 @@ class TransferActions:
                 stop = lambda: stopped[0] or cancelled()
                 if options is None:
                     return export_quick(source, chosen, destination, single, stop, task.progress.emit)
-                return export_bundle(source, chosen, destination, options, stop, task.progress.emit)
+                target = self.clipboard_exports.destination() if clipboard else destination
+                return export_bundle(source, chosen, target, options, stop, task.progress.emit, clipboard=clipboard)
             task = Task(copy, self)
             self.export_task = task
             task.progress.connect(progress.progress)
             def accept(result):
-                message = tr('已另存为 {0} 个音频到：{1}', result['count'], result['folder'])
+                if clipboard and (stopped[0] or self.close_pending):
+                    progress.finish(tr('操作已取消'))
+                    return
+                if clipboard and not self.copy_archive_files(result['paths']):
+                    progress.finish(self.last_error)
+                    return
+                message = (tr('已复制 {0} 个文件', result['count']) if clipboard else
+                           tr('已另存为 {0} 个音频到：{1}', result['count'], result['folder']))
                 notices = result['warnings']
                 if notices:
                     message += '\n' + tr('有 {0} 项提示，详情已写入程序日志。', len(notices))
@@ -157,7 +198,7 @@ class TransferActions:
             task.start(); self.update_actions()
         # A short barrier waits for an already-running rename/tag commit. Bulk
         # copying then runs independently so incoming audio can still be backed up.
-        self.run_io(prepare, launch, tr('准备详细另存为…'), foreground=False)
+        self.run_io(prepare, launch, tr(title), foreground=False)
 
     def supplement_history(self):
         if not self.history_folder or not self.view_store or self.browse_task:

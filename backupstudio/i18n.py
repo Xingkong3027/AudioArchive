@@ -29,7 +29,7 @@ def current_language():
 
 def status_text(text):
     """Translate only application-owned cached labels, never user/game content."""
-    for original in ('尚无体验信息', '未识别', '已识别', '待重试', '获取中', '可重建索引', '无法读取', '读取中', '未知'):
+    for original in ('尚无体验信息', '未识别', '已识别', '待重试', '获取中', '获取失败', '可重建索引', '无法读取', '读取中', '未知'):
         if text in (original, ENGLISH.get(original)):
             return tr(original)
     return text

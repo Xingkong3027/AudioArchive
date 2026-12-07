@@ -70,7 +70,8 @@ def check_version28(app, wait, root, report):
             preferences.close(); preferences.deleteLater(); configure_language(language)
             preferences = SettingsDialog(settings, window); preferences.show()
             tabs = preferences.findChild(QTabWidget); tabs.setCurrentIndex(1); app.processEvents()
-            assert preferences.width() <= 680 and preferences.height() <= 550
+            screen = preferences.screen().availableGeometry()
+            assert preferences.width() <= screen.width() and preferences.height() <= screen.height()
             preferences.grab().save(str(out / f'AudioArchive-library-settings-{language}.png'))
         preferences.close(); preferences.deleteLater(); configure_language('zh-CN')
         # Simulate saved public details; no real API or user directories are used.

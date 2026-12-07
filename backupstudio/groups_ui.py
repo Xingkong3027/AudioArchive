@@ -1,4 +1,4 @@
-"""Persistent audio groups and their actions in the flat backup table."""
+"""Per-session playlists, including compatibility with old single-group records."""
 from dataclasses import replace
 import re
 import uuid
@@ -14,6 +14,7 @@ from .i18n import tr
 
 
 MAX_GROUP_NUMBER = 999_999_999
+UNASSIGNED_PLAYLIST = '@unassigned'
 
 
 def numbered_groups(groups):
@@ -56,28 +57,22 @@ def group_label(group):
     return f"{group['number']}. {group['name']}" if 'number' in group else group['name']
 
 
-def group_rows(store, rows):
-    groups = audio_groups(store)
-    if not groups:
-        return []
-    headers = dict(groups)
-    headers[''] = dict(name=tr('未分类'), color=None)
-    order = {key: i for i, key in enumerate(headers)}
-    counts = dict.fromkeys(headers, 0)
-    for row in rows:
-        key = row['group_id'] if row.get('group_id') in groups else ''
-        row.update(group_id=key, group_order=order[key], group_color=headers[key]['color'])
-        counts[key] += 1
-    return [
-        dict(path='', stable_id=(store.session_id, 'group', key), group_header=True,
-             group_id=key, group_order=order[key], group_color=group['color'],
-             name=tr('{0} · {1} 个音频', group_label(group), counts[key]))
-        for key, group in headers.items()
-    ]
+def playlist_ids(record, groups):
+    return [key for key in (record.playlist_ids or [record.group_id]) if key in groups]
+
+
+def with_playlists(record, keys):
+    keys = list(dict.fromkeys(keys))
+    return replace(record, playlist_ids=keys, group_id=keys[0] if keys else '')
+
+
+def playlist_colors(record, groups, prioritize_large):
+    keys = sorted(playlist_ids(record, groups), key=lambda key: groups[key]['number'], reverse=prioritize_large)
+    return [(key, groups[key]['name'], groups[key]['color']) for key in keys]
 
 
 class GroupDialog(QDialog):
-    def __init__(self, group=None, parent=None):
+    def __init__(self, group=None, parent=None, *, playlist=False):
         super().__init__(parent)
         self.setWindowTitle(tr('编辑分组') if group else tr('为分组起名'))
         self.setMinimumWidth(330)
@@ -93,6 +88,7 @@ class GroupDialog(QDialog):
         self.number.setToolTip(tr('1–9 号用对应数字键，10 号用 0。编号越小越靠前。'))
         layout.addRow(tr('分组编号'), self.number)
         self.color = QColor(group['color'] if group else '#65b9a7')
+        self.playlist = playlist
         self.color_button = QPushButton()
         self.color_button.clicked.connect(self.choose_color)
         layout.addRow(tr('颜色'), self.color_button)
@@ -104,9 +100,14 @@ class GroupDialog(QDialog):
         buttons.accepted.connect(self.accept)
         buttons.rejected.connect(self.reject)
         layout.addRow(buttons)
+        if playlist:
+            self.setWindowTitle(tr('编辑歌单' if group else '添加歌单'))
+            self.name.setPlaceholderText(tr('输入歌单名称'))
+            layout.labelForField(self.number).setText(tr('歌单编号'))
+            self.number.setToolTip(tr('数字键 1–9、0 对应歌单 1–10。'))
 
     def choose_color(self):
-        color = QColorDialog.getColor(self.color, self, tr('选择分组颜色'))
+        color = QColorDialog.getColor(self.color, self, tr('选择歌单颜色' if self.playlist else '选择分组颜色'))
         if color.isValid():
             self.color = color
             self.update_color()
@@ -166,12 +167,12 @@ class GroupActions:
         def done(store):
             if self.view_store and store.session_id == self.view_store.session_id:
                 self.display_store(store)
-            self.status_label.setText(tr('分组已保存。'))
-        self.run_library(view.folder, view.session_id, work, done, tr('正在保存分组…'))
+            self.status_label.setText(tr('歌单已保存。'))
+        self.run_library(view.folder, view.session_id, work, done, tr('正在保存歌单…'))
         self.update_actions()
 
     def create_group(self):
-        self.edit_group()
+        self.edit_group(assign_selected=True)
 
     def edit_group(self, key=None, *, assign_selected=False):
         view = self.view_store
@@ -181,7 +182,7 @@ class GroupActions:
         if key is not None and not group:
             return
         selected = {record.id for record in self.transfer_records(False)} if assign_selected else set()
-        dialog = GroupDialog(group, self)
+        dialog = GroupDialog(group, self, playlist=True)
         if dialog.exec() != QDialog.DialogCode.Accepted:
             dialog.deleteLater()
             return
@@ -193,36 +194,42 @@ class GroupActions:
         def apply(groups, records):
             old = groups.get(destination)
             if key and not old:
-                raise ValueError(tr('分组已不存在。'))
+                raise ValueError(tr('歌单已不存在。'))
             assigned = number or next_group_number({k: g for k, g in groups.items() if k != destination})
             occupied = next((g for k, g in groups.items() if k != destination and g['number'] == assigned), None)
             if occupied:
                 if not old:
-                    raise ValueError(tr('该分组编号已被使用。'))
+                    raise ValueError(tr('该歌单编号已被使用。'))
                 occupied['number'] = old['number']
             names = {g['name'].casefold() for k, g in groups.items() if k != destination}
             label = name
             if not label:
                 suffix = assigned
-                label = tr('分组{0}', suffix)
+                label = tr('歌单 {0}', suffix)
                 while label.casefold() in names:
                     suffix += 1
-                    label = tr('分组{0}', suffix)
+                    label = tr('歌单 {0}', suffix)
             if label.casefold() in names:
-                raise ValueError(tr('已有同名分组。'))
+                raise ValueError(tr('已有同名歌单。'))
             groups[destination] = dict(name=label, color=color, number=assigned)
-            return groups, [replace(r, group_id=destination) if r.id in selected else r for r in records]
+            return groups, [with_playlists(r, playlist_ids(r, groups) + [destination]) if r.id in selected else r for r in records]
         self.change_groups(view, apply)
 
-    def move_to_group(self, key):
+    def move_to_group(self, key, *, remove=False):
         view = self.view_store
         ids = {r.id for r in self.transfer_records(False)}
         if not ids:
             return
         def apply(groups, records):
             if key and key not in groups:
-                raise ValueError(tr('分组已不存在。'))
-            return groups, [replace(r, group_id=key) if r.id in ids else r for r in records]
+                raise ValueError(tr('歌单已不存在。'))
+            updated = []
+            for record in records:
+                if record.id in ids:
+                    members = playlist_ids(record, groups)
+                    record = with_playlists(record, [member for member in members if member != key] if remove else members + [key])
+                updated.append(record)
+            return groups, updated
         self.change_groups(view, apply)
 
     def dissolve_group(self, key):
@@ -230,27 +237,35 @@ class GroupActions:
         group = audio_groups(view).get(key)
         if not group or self.group_edit_busy():
             return
-        if QMessageBox.question(self, tr('解散分组'), tr('解散「{0}」并将其中音频移回未分类？', group['name'])) != QMessageBox.StandardButton.Yes:
+        if QMessageBox.question(self, tr('解散歌单'), tr('解散此歌单？其中的音频仍会保留。')) != QMessageBox.StandardButton.Yes:
             return
         def apply(groups, records):
             groups.pop(key, None)
-            return groups, [replace(r, group_id='') if r.group_id == key else r for r in records]
+            return groups, [with_playlists(r, playlist_ids(r, groups)) for r in records]
         self.change_groups(view, apply)
 
     def add_group_move_menu(self, menu):
-        submenu = menu.addMenu(tr('移到分组'))
-        submenu.addAction(tr('新建分组…'), lambda: self.edit_group(assign_selected=True))
+        submenu = menu.addMenu(tr('添加到歌单'))
+        submenu.addAction(tr('添加歌单'), lambda: self.edit_group(assign_selected=True))
         groups = audio_groups(self.view_store)
         if groups:
             submenu.addSeparator()
             for key, group in groups.items():
                 submenu.addAction(group_label(group), lambda _checked=False, k=key: self.move_to_group(k))
-            submenu.addAction(tr('未分类'), lambda: self.move_to_group(''))
+            selected = self.transfer_records(False)
+            current = [key for key in groups if any(key in playlist_ids(r, groups) for r in selected)]
+            if current:
+                remove = menu.addMenu(tr('从歌单移除'))
+                for key in current:
+                    remove.addAction(group_label(groups[key]), lambda _checked=False, k=key: self.move_to_group(k, remove=True))
+                remove.setEnabled(not self.group_edit_busy())
         submenu.setEnabled(not self.group_edit_busy())
 
     def copy_group(self, *, group_id):
         if self.group_edit_busy():
             return
+        if self.settings.advanced_copy:
+            return self.archive_transfer(group_id=group_id, clipboard=True)
         records = self.transfer_records(False, group_id=group_id)
         if records:
             self.copy_archive_files(self.view_store.folder / record.filename for record in records)
@@ -258,19 +273,17 @@ class GroupActions:
     def group_context_menu(self, row, point):
         key = row['group_id']
         menu = QMenu(self)
-        label = '展开分组' if self.proxy.group_collapsed(key) else '收起分组'
-        menu.addAction(tr(label), lambda: self.toggle_group(key))
         if key:
-            menu.addAction(tr('编辑分组'), lambda: self.edit_group(key)).setEnabled(not self.group_edit_busy())
-            menu.addAction(tr('解散分组'), lambda: self.dissolve_group(key)).setEnabled(not self.group_edit_busy())
+            menu.addAction(tr('编辑歌单'), lambda: self.edit_group(key)).setEnabled(not self.group_edit_busy())
+            menu.addAction(tr('解散歌单'), lambda: self.dissolve_group(key)).setEnabled(not self.group_edit_busy())
         menu.addSeparator()
         available = not self.group_edit_busy() and bool(self.transfer_records(False, group_id=key))
         for label, operation in (
-            ('复制分组内文件', self.copy_group),
-            ('快速另存为分组音频…', self.export_files),
-            ('详细另存为分组音频…', self.export_detailed),
-            ('还原分组音频的元数据…', self.restore_metadata),
-            ('删除分组音频…', self.delete_selected),
+            ('复制歌单内文件', self.copy_group),
+            ('快速另存为歌单音频…', self.export_files),
+            ('详细另存为歌单音频…', self.export_detailed),
+            ('还原歌单音频的元数据…', self.restore_metadata),
+            ('删除歌单音频…', self.delete_selected),
         ):
             menu.addAction(tr(label), lambda _checked=False, action=operation: action(group_id=key)).setEnabled(available)
-        menu.exec(self.table.viewport().mapToGlobal(point))
+        menu.exec(self.shared_playlist.mapToGlobal(point))

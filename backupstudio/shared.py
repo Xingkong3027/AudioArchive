@@ -217,7 +217,7 @@ class SharedLibrary:
             atomic_json(folder / 'experience.json', info)
         entry = archive.entries.get(store.session_id)
         if not entry or entry['data'].get('latest_visit_id') != self.visit:
-            archive.entries[store.session_id] = dict(store=store, data=info, due=0, inflight=False)
+            archive.entries[store.session_id] = dict(store=store, data=info, inflight=False)
         archive.current_session_id = store.session_id
 
     def refresh_identity(self, identity, archive):
@@ -323,15 +323,19 @@ class SharedLibrary:
             temporary = self.audio / ('.' + uuid.uuid4().hex + '.part')
             try:
                 copy_verified(path, temporary, digest, cancelled)
+                size = temporary.stat().st_size
                 os.replace(temporary, target)
                 self.pending_files.append(target)
             finally:
-                temporary.unlink(missing_ok=True)
-        elif not self.matches(target, digest, cancelled):
-            raise OSError(tr('共享库文件校验失败：{0}', target.name))
+                if temporary.exists():
+                    temporary.unlink()
+        else:
+            if not self.matches(target, digest, cancelled):
+                raise OSError(tr('共享库文件校验失败：{0}', target.name))
+            size = target.stat().st_size
         if current:
             return current, False
-        record = Record(digest, target.name, original_name, target.stat().st_size, digest, when,
+        record = Record(digest, target.name, original_name, size, digest, when,
                         info['title'], info['duration'], info['sample_rate'], info['format'],
                         source_sha256=digest, codec=info['codec'], original_title=info['title'])
         data['audio'][digest] = current = asdict(record)
@@ -353,25 +357,47 @@ class SharedLibrary:
         digest = digest or file_hash(path, cancelled)
         if not digest_ok(digest):
             raise ValueError('Invalid source SHA-256')
-        when = now()
+        result, = self.ingest_batch(((path, original_name, digest, now()),), cancelled)
+        if isinstance(result, Exception):
+            raise result
+        return result
+
+    def ingest_batch(self, entries, cancelled):
+        if not entries:
+            return []
         data = self.reload()
-        blocked = self.block_status(data, digest)
-        if blocked:
-            return None, False, blocked
+        blocked = [self.block_status(data, digest) for _, _, digest, _ in entries]
+        if all(blocked):
+            return [(None, False, status) for status in blocked]
+
+        results = []
         with self.transaction() as data:
-            blocked = self.block_status(data, digest)
-            if blocked:
-                return None, False, blocked
-            exp = self.experience(data, self.key, self.identity)
-            local = digest in exp['links']
-            record, added = self.ensure_audio(data, path, digest, original_name, when, cancelled)
-            visit = data['visits'].setdefault(self.visit, dict(key=self.key, started_at=self.started_at or when,
-                                                              identity=self.identity, audio={}))
-            visit['audio'].setdefault(digest, when)
-            visit.setdefault('observations', {}).setdefault(digest, []).append({'at': when, 'source': original_name})
-            self.link(exp, digest, when, original_name)
-            status = '已备份' if added else '重复(体验)' if local else '重复(全局)'
-            return Record(**record), added, tr(status)
+            for path, original_name, digest, when in entries:
+                if cancelled():
+                    raise InterruptedError(tr('操作已取消'))
+                reason = self.block_status(data, digest)
+                if reason:
+                    results.append((None, False, reason))
+                    continue
+                exp = self.experience(data, self.key, self.identity)
+                local = digest in exp['links']
+                try:
+                    record, added = self.ensure_audio(data, path, digest, original_name, when, cancelled)
+                except InterruptedError:
+                    raise
+                except (OSError, ValueError) as exc:
+                    results.append(exc)
+                    continue
+                visit = data['visits'].setdefault(self.visit, dict(key=self.key, started_at=self.started_at or when,
+                                                                  identity=self.identity, audio={}))
+                visit['audio'].setdefault(digest, when)
+                visit.setdefault('observations', {}).setdefault(digest, []).append({'at': when, 'source': original_name})
+                self.link(exp, digest, when, original_name)
+                status = '已备份' if added else '重复(体验)' if local else '重复(全局)'
+                results.append((Record(**record), added, tr(status)))
+            if cancelled():
+                raise InterruptedError(tr('操作已取消'))
+        return results
 
     def block_status(self, data, digest):
         if digest in data['blacklist']:
@@ -484,10 +510,11 @@ class SharedLibrary:
             details = info[key]
             folder = covers[key]
             scope = identity if identity is not None else details
+            status = '获取失败' if details.get('error') else '备份日期' if estimated else '已识别' if details.get('name') else '未识别'
             return dict(folder=f'{folder}#{visit_id}' if visit_id else folder, cover_folder=folder,
                         day=when[:10], time=when[11:19], count=count,
                         name=details.get('name') or (tr('未识别体验') if key == 'Unknown' else key),
-                        status=tr('备份日期') if estimated else tr('已识别') if details.get('name') else tr('未识别'),
+                        status=tr(status), fetch_error=str(details.get('error') or ''),
                         description=details.get('description', ''), kind='time' if visit_id else 'experience',
                         visits=counts[key], shared_scope=(key, visit_id),
                         **{k: scope.get(k, '') for k in ('place_id', 'universe_id', 'server_id')})
@@ -560,12 +587,13 @@ class SharedLibrary:
         self.blocked_visit.update(blocked)
 
     def export(self, view, records, destination, names, tags, cancelled):
+        from .clipboard_cache import batch_name
         from .manual_naming import manual_filename
         from .file_options import clean_component
         destination = Path(destination).resolve()
         if destination == self.root.resolve() or self.root.resolve() in destination.parents:
             raise ValueError(tr('请选择共享库以外的目标目录。'))
-        folder = destination / ('AudioArchive-' + uuid.uuid4().hex[:12])
+        folder = destination / batch_name()
         used, warnings = set(), []
         paths = []
         with tempfile.TemporaryDirectory(prefix='.audio-export-', dir=destination) as staging:
@@ -596,5 +624,6 @@ class SharedLibrary:
                 paths.append(str(folder / name))
             if cancelled():
                 raise InterruptedError(tr('操作已取消'))
+            os.utime(staged, None)
             staged.rename(folder)
             return paths, warnings

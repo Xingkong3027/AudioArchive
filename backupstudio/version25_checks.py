@@ -5,7 +5,8 @@ import sys
 import shutil
 from unittest.mock import patch
 from PySide6.QtWidgets import QTabWidget
-from PySide6.QtCore import Qt
+from PySide6.QtCore import QPoint, QPointF, Qt
+from PySide6.QtGui import QWheelEvent
 from .app import MainWindow, SettingsDialog
 from .config import Settings
 from .demo import create_demo
@@ -44,7 +45,9 @@ def check_version25(window, app, wait, root, report):
         dialog = SettingsDialog(native.settings, native)
         dialog.show()
         app.processEvents()
-        assert dialog.width() <= 660 and dialog.height() <= 520
+        screen = dialog.screen().availableGeometry()
+        assert min(740, screen.width() - 32) <= dialog.width() <= screen.width()
+        assert dialog.height() <= screen.height()
         assert not dialog.metadata_enabled.isChecked() and dialog.residual_enabled.isChecked()
         assert not dialog.residual_auto.isChecked()
         assert all(not box.isEnabled() and not mode.isEnabled() for box, mode in dialog.tag_fields.values())
@@ -54,6 +57,22 @@ def check_version25(window, app, wait, root, report):
         box.setChecked(True)
         assert combo.isEnabled()
         tabs = dialog.findChild(QTabWidget)
+        tabs.setCurrentIndex(1)
+        dialog.resize(dialog.width(), 490)
+        app.processEvents()
+        area = tabs.currentWidget()
+        assert area.verticalScrollBar().maximum() > 0
+        assert dialog.retry_limit.value() == 3 and dialog.retry_reset.currentData() == 'manual'
+        for control, value in ((dialog.retry_limit, dialog.retry_limit.value), (dialog.retry_reset, dialog.retry_reset.currentData)):
+            original = value()
+            area.verticalScrollBar().setValue(0)
+            control.setFocus()
+            origin = QPointF(control.rect().center())
+            wheel = QWheelEvent(origin, QPointF(control.mapToGlobal(origin.toPoint())), QPoint(),
+                                QPoint(0, -120), Qt.MouseButton.NoButton, Qt.KeyboardModifier.NoModifier,
+                                Qt.ScrollPhase.NoScrollPhase, False)
+            app.sendEvent(control, wheel)
+            assert value() == original and area.verticalScrollBar().value() > 0
         for index, name in ((0, 'backup'), (3, 'files'), (4, 'leftovers'), (5, 'metadata')):
             tabs.setCurrentIndex(index)
             app.processEvents()

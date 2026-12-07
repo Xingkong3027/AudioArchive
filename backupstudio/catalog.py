@@ -1,7 +1,9 @@
 from __future__ import annotations
 from .i18n import tr
 from pathlib import Path
-from dataclasses import asdict, replace
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
+from dataclasses import asdict, dataclass, replace
 import base64
 import datetime as dt
 import os
@@ -11,6 +13,7 @@ import time
 import uuid
 from .storage import SessionStore, Record, file_hash, timestamp
 from .experience import SIDECARS
+from .cache import AudioCache
 
 AUDIO_EXTENSIONS = {".wav", ".mp3", ".ogg", ".oga", ".flac", ".opus", ".aac", ".m4a", ".aif", ".aiff", ".wma"}
 
@@ -164,6 +167,22 @@ def verify_session(folder, cancelled=lambda: False):
     return checked, issues
 
 
+@dataclass
+class CaptureCandidate:
+    path: Path
+    row: dict
+    signature: tuple
+
+
+@dataclass
+class CapturedAudio:
+    path: Path
+    digest: str
+    observed_at: str
+    snapshot: object = None
+    cache_error: str = ''
+
+
 class BackupEngine:
     """Owned by one serialized I/O worker; viewing history never changes its live store."""
     def __init__(self, source, root, auto_session=True, stable_seconds=1.0):
@@ -182,6 +201,7 @@ class BackupEngine:
         self.pending_removal = None
         self.session_change_pending = False
         self.error_signatures = set()
+        self.retry_sources = {}
         self.experience = None
         self.excluded = {}
         self.denied = {}
@@ -304,151 +324,41 @@ class BackupEngine:
         self.duplicate_commits = {name: value for name, value in self.duplicate_commits.items() if name in names}
         self.excluded = {name: value for name, value in self.excluded.items() if name in names}
         self.denied = {name: value for name, value in self.denied.items() if name in names}
-        last_log_check = time.monotonic()
-        copied, more = 0, False
-        scan_started = time.monotonic()
-        identities = {}
+        self.retry_sources = {name: value for name, value in self.retry_sources.items() if name in names}
+        candidates, identities = [], {}
+        size = 0
+        more = False
         for entry in entries:
-            path = Path(entry.path)
             if cancelled():
                 raise InterruptedError(tr('扫描已取消'))
-            if self.experience and self.experience.settings.experience_enabled and time.monotonic() - last_log_check >= .25:
-                last_log_check = time.monotonic()
-                revision = self.experience.revision
-                try:
-                    self.experience.before_scan(self, last_log_check, logs, enabled)
-                    if self.experience.revision != revision:
-                        break  # The next pass reassesses signatures before copying to another game.
-                except (OSError, ValueError):
-                    pass
+            path = Path(entry.path)
             try:
                 stat = entry.stat(follow_symlinks=False)
                 identities[path.name] = (stat.st_size, stat.st_mtime_ns, stat.st_ino)
-                signature = (stat.st_size, stat.st_mtime_ns)
-                created_ns = getattr(stat, 'st_birthtime_ns', getattr(stat, 'st_ctime_ns', 0) if os.name == 'nt' else 0)
-                row = dict(name=path.name, size=stat.st_size, created_ns=created_ns, path=str(path),
-                           source_signature=signature)
-                previous = self.observed.get(path.name)
-                if previous is None or previous[0] != signature:
-                    self.observed[path.name] = (signature, now)
-                stable = previous is not None and previous[0] == signature and now - previous[1] >= self.stable_seconds
-                committed = self.committed.get(path.name)
-                already = bool(committed and committed[0] == signature and committed[1].is_file())
-                excluded = self.excluded.get(path.name) == signature
-                from .library import identity_key
-                identity = self.experience.tracker.identity if self.experience else {}
-                deny_key = (self.store.session_id if self.store else '', identity_key(identity), signature)
-                denied = self.denied.get(path.name)
-                if denied and denied[0] != deny_key:
-                    self.denied.pop(path.name, None); denied = None
-                duplicate = self.duplicate_commits.get(path.name)
-                saved_state = duplicate[1] if duplicate and duplicate[0] == signature else tr('已备份')
-                state = saved_state if already else tr('等待写入稳定') if not stable else tr('待备份') if enabled else tr('备份已暂停')
-                if excluded:
-                    state = tr('上一体验遗留缓存')
-                if denied:
-                    state = denied[1]
-                if enabled and confirming_session and not already:
-                    state = tr('等待会话确认')
-                eligible = stable and stat.st_size > 0 and not already and not excluded and not denied
-                budget = copied < 24 and (copied == 0 or time.monotonic() - scan_started < .35)
-                if eligible and not confirming_session and not budget:
-                    more = True
-                if not confirming_session and eligible and budget:
-                    if copied == 0:
-                        scan_started = time.monotonic()
-                    if self.store is None or (self.layout == 'time' and self.store.folder.parent.name != dt.datetime.now().strftime("%Y-%m-%d")):
-                        self.new_session()
-                        logs.append(tr('新会话：{0} / {1}', self.store.folder.parent.name, self.store.folder.name))
-                    if not self.shared and self.customizations and (self.options.get('fields') or self.options.get('mode', 'date_title') != 'date_title'):
-                        self.customizations.add(self.store, force=True)
-                    snapshot = None
-                    if self.audio_cache:
-                        try:
-                            snapshot = self.audio_cache.acquire(path, cancelled)
-                        except InterruptedError:
-                            raise
-                        except OSError as exc:
-                            key = ("audio-cache", str(exc))
-                            if key not in self.error_signatures:
-                                self.error_signatures.add(key)
-                                logs.append(tr('缓存暂不可写，直接保存正式备份：{0}', exc))
-                    shared_state = None
-                    if self.shared:
-                        if snapshot:
-                            with snapshot:
-                                record, added, shared_state = self.shared.ingest(snapshot.path, path.name, cancelled, digest=snapshot.digest)
-                        else:
-                            record, added, shared_state = self.shared.ingest(path, path.name, cancelled)
-                        if record is None:
-                            reason = shared_state
-                            self.denied[path.name] = ((self.store.session_id, identity_key(identity), signature), reason)
-                            copied += 1
-                            sources.append(dict(row, state=reason))
-                            continue
-                    elif snapshot:
-                        with snapshot:
-                            from .deletion import block_reason
-                            reason = block_reason(self.store, snapshot.digest, identity)
-                            if reason:
-                                self.denied[path.name] = ((self.store.session_id, identity_key(identity), signature), reason)
-                                copied += 1
-                                sources.append(dict(row, state=reason))
-                                continue
-                            if self.library and self.library.blocked(self.store, snapshot.digest, self.experience.tracker.identity):
-                                self.excluded[path.name] = signature
-                                sources.append(dict(row, state=tr('回退后暂不收录')))
-                                continue
-                            duplicate = self.store.content_record(snapshot.digest, cancelled) if self.library else None
-                            if duplicate:
-                                record, added = duplicate, False
-                            else:
-                                info = metadata(snapshot.path)
-                                info.update(_policy=self.options, _experience=self.session_info())
-                                record, added = self.audio_cache.commit_backup(self.store, snapshot, info, self.root, cancelled)
+                row, eligible = self.source_entry(path, stat, now, confirming_session)
+                sources.append(row)
+                if eligible and not confirming_session:
+                    if len(candidates) >= 12 or (candidates and size + stat.st_size > 64 * 1024 ** 2):
+                        more = True
                     else:
-                        from .deletion import block_reason
-                        digest = file_hash(path, cancelled)
-                        reason = block_reason(self.store, digest, identity)
-                        if reason:
-                            self.denied[path.name] = ((self.store.session_id, identity_key(identity), signature), reason)
-                            copied += 1
-                            sources.append(dict(row, state=reason))
-                            continue
-                        if self.library and self.library.blocked(self.store, digest, self.experience.tracker.identity):
-                            self.excluded[path.name] = signature
-                            sources.append(dict(row, state=tr('回退后暂不收录')))
-                            continue
-                        info = metadata(path)
-                        info.update(_policy=self.options, _experience=self.session_info())
-                        record, added = self.store.copy_source(path, info, cancelled)
-                    if self.library:
-                        self.library.observe(self.store, record, path.name, added)
-                    committed = self.committed[path.name] = (signature, self.store.folder / record.filename)
-                    already = True
-                    if added:
-                        self.duplicate_commits.pop(path.name, None)
-                    else:
-                        self.duplicate_commits[path.name] = (signature, shared_state or tr('已重复'))
-                    copied += 1
-                    if not self.shared and self.residual:
-                        self.residual.proof(path.name, identities[path.name], self.store, record)
-                    if not self.shared and self.options.get('hide'):
-                        from .file_options import hide_auxiliary
-                        hide_auxiliary(self.store.folder, True)
-                    state = shared_state or tr('已备份' if added else '已重复')
-                    if added:
-                        logs.append(tr('已备份：{0} → {1}', path.name, record.filename))
-                target = str(committed[1]) if already and not excluded and not denied else ''
-                sources.append(dict(row, state=state, backup_path=target))
-            except InterruptedError:
-                raise
-            except Exception as exc:
-                sources.append({"name": path.name, "size": 0, "created_ns": 0, "state": tr('稍后重试'), "path": str(path)})
-                error_key = (path.name, str(exc))
-                if error_key not in self.error_signatures:
-                    logs.append(f"{path.name}：{exc}")
-                    self.error_signatures.add(error_key)
+                        # Windows DirEntry.stat may omit st_ino and st_dev.
+                        identity_stat = path.stat(follow_symlinks=False)
+                        if (identity_stat.st_size, identity_stat.st_mtime_ns) != row['source_signature']:
+                            raise OSError(tr('源文件仍在变化，稍后重试'))
+                        candidates.append(CaptureCandidate(path, row, AudioCache.signature(identity_stat)))
+                        size += stat.st_size
+            except OSError as exc:
+                if sources and sources[-1]['name'] == path.name:
+                    row = sources[-1]
+                else:
+                    row = dict(name=path.name, size=0, created_ns=0, path=str(path))
+                    sources.append(row)
+                self.backup_error(row, exc, logs)
+
+        if candidates:
+            interrupted = self.collect_batch(candidates, sources, identities, logs, cancelled)
+            confirming_session = confirming_session or interrupted
+            more = more or interrupted
         if len(self.error_signatures) > 1000:
             self.error_signatures.clear()
         if self.audio_cache and now - self.audio_cache.last_prune > 60:
@@ -471,6 +381,210 @@ class BackupEngine:
                 "session_pending": confirming_session or self.session_change_pending,
                 "more": more, "residuals": candidates}
         return self.last_result
+
+    def source_entry(self, path, stat, scan_time, confirming):
+        from .library import identity_key
+        name = path.name
+        signature = stat.st_size, stat.st_mtime_ns
+        created_ns = getattr(stat, 'st_birthtime_ns', getattr(stat, 'st_ctime_ns', 0) if os.name == 'nt' else 0)
+        previous = self.observed.get(name)
+        if previous is None or previous[0] != signature:
+            self.observed[name] = (signature, scan_time)
+        stable = previous is not None and previous[0] == signature and scan_time - previous[1] >= self.stable_seconds
+        committed = self.committed.get(name)
+        already = bool(committed and committed[0] == signature and committed[1].is_file())
+        excluded = self.excluded.get(name) == signature
+        identity = self.experience.tracker.identity if self.experience else {}
+        deny_key = (self.store.session_id if self.store else '', identity_key(identity), signature)
+        denied = self.denied.get(name)
+        if denied and denied[0] != deny_key:
+            self.denied.pop(name, None)
+            denied = None
+        duplicate = self.duplicate_commits.get(name)
+        saved = duplicate[1] if duplicate and duplicate[0] == signature else tr('已备份')
+        state = saved if already else tr('待备份' if stable else '等待写入稳定')
+        retry = self.retry_sources.get(name)
+        cooling_down = retry and retry[0] == signature and scan_time < retry[1]
+        if cooling_down and not already:
+            state = tr('稍后重试')
+        if excluded:
+            state = tr('上一体验遗留缓存')
+        if denied:
+            state = denied[1]
+        if confirming and not already:
+            state = tr('等待会话确认')
+        eligible = stable and stat.st_size > 0 and not already and not excluded and not denied and not cooling_down
+        target = str(committed[1]) if already and not excluded and not denied else ''
+        return dict(name=name, size=stat.st_size, created_ns=created_ns, path=str(path),
+                    source_signature=signature, state=state, backup_path=target), eligible
+
+    def capture(self, candidate, cancelled):
+        path, signature = candidate.path, candidate.signature
+        observed_at = dt.datetime.now().astimezone().isoformat(timespec='microseconds')
+        error = ''
+        if self.audio_cache:
+            try:
+                snapshot = self.audio_cache.acquire(path, cancelled, source_signature=signature)
+                return CapturedAudio(snapshot.path, snapshot.digest, observed_at, snapshot)
+            except InterruptedError:
+                raise
+            except OSError as exc:
+                error = str(exc)
+        if AudioCache.signature(path.stat()) != signature:
+            raise OSError(tr('源文件仍在变化，稍后重试'))
+        digest = file_hash(path, cancelled)
+        if AudioCache.signature(path.stat()) != signature:
+            raise OSError(tr('源文件仍在变化，稍后重试'))
+        return CapturedAudio(path, digest, observed_at, cache_error=error)
+
+    def capture_batch(self, candidates, resources, logs, cancelled):
+        prepared = []
+        stopped = False
+        # Readers build and hash pinned snapshots. Only the scan worker commits
+        # anything to the archive. Consume every future even on cancellation so
+        # a completed snapshot is always released.
+        with ThreadPoolExecutor(max_workers=min(2, len(candidates)), thread_name_prefix='backup-read') as readers:
+            futures = [readers.submit(self.capture, candidate, cancelled) for candidate in candidates]
+            for candidate, future in zip(candidates, futures):
+                try:
+                    captured = future.result()
+                except InterruptedError:
+                    stopped = True
+                except Exception as exc:
+                    self.backup_error(candidate.row, exc, logs)
+                else:
+                    if captured.snapshot:
+                        resources.enter_context(captured.snapshot)
+                    if captured.cache_error:
+                        error_key = ('audio-cache', captured.cache_error)
+                        if error_key not in self.error_signatures:
+                            self.error_signatures.add(error_key)
+                            logs.append(tr('缓存暂不可写，直接保存正式备份：{0}', captured.cache_error))
+                    prepared.append((candidate, captured))
+        if stopped or cancelled():
+            raise InterruptedError(tr('扫描已取消'))
+        return prepared
+
+    def collect_batch(self, candidates, sources, identities, logs, cancelled):
+        with ExitStack() as resources:
+            prepared = self.capture_batch(candidates, resources, logs, cancelled)
+            if not prepared:
+                return False
+            if self.experience and self.experience.settings.experience_enabled:
+                revision = self.experience.revision
+                try:
+                    pending = self.experience.before_scan(self, time.monotonic(), logs)
+                except (OSError, ValueError) as exc:
+                    logs.append(tr('体验识别暂不可用，音频备份继续：{0}', exc))
+                    pending = False
+                if pending or self.experience.revision != revision:
+                    for row in sources:
+                        if self.excluded.get(row['name']) == row.get('source_signature') and row.get('source_signature'):
+                            row.update(state=tr('上一体验遗留缓存'), backup_path='')
+                    for candidate, _ in prepared:
+                        if self.excluded.get(candidate.path.name) != candidate.row['source_signature']:
+                            candidate.row['state'] = tr('等待会话确认')
+                    return True
+            try:
+                if self.store is None or (self.layout == 'time' and self.store.folder.parent.name != dt.datetime.now().strftime("%Y-%m-%d")):
+                    self.new_session()
+                    logs.append(tr('新会话：{0} / {1}', self.store.folder.parent.name, self.store.folder.name))
+                if not self.shared and self.customizations and (self.options.get('fields') or self.options.get('mode', 'date_title') != 'date_title'):
+                    self.customizations.add(self.store, force=True)
+                if self.shared:
+                    entries = [(audio.path, candidate.path.name, audio.digest, audio.observed_at)
+                               for candidate, audio in prepared]
+                    results = self.shared.ingest_batch(entries, cancelled)
+                else:
+                    results = self.commit_legacy_batch(prepared, cancelled)
+            except InterruptedError:
+                raise
+            except (OSError, ValueError) as exc:
+                for candidate, _ in prepared:
+                    self.backup_error(candidate.row, exc, logs)
+                return False
+
+        for (candidate, _), outcome in zip(prepared, results):
+            if isinstance(outcome, Exception):
+                self.backup_error(candidate.row, outcome, logs)
+            else:
+                self.record_backup_result(candidate, outcome, identities, logs)
+        if not self.shared and self.options.get('hide') and any(
+                not isinstance(outcome, Exception) and outcome[0] for outcome in results):
+            from .file_options import hide_auxiliary
+            hide_auxiliary(self.store.folder, True)
+        return False
+
+    def commit_legacy_batch(self, prepared, cancelled):
+        from .deletion import block_reason
+        results = []
+        identity = self.experience.tracker.identity if self.experience else {}
+        experience = self.session_info()
+        with self.store.batch_backups():
+            for candidate, audio in prepared:
+                if cancelled():
+                    raise InterruptedError(tr('扫描已取消'))
+                try:
+                    blocked = block_reason(self.store, audio.digest, identity)
+                    if not blocked and self.library and self.library.blocked(self.store, audio.digest, identity):
+                        blocked = tr('回退后暂不收录')
+                    if blocked:
+                        results.append((None, False, blocked))
+                        continue
+                    old = self.store.content_record(audio.digest, cancelled) if self.library else None
+                    if old:
+                        results.append((old, False, tr('已重复')))
+                        continue
+                    info = metadata(audio.path)
+                    info.update(_policy=self.options, _experience=experience)
+                    if audio.snapshot:
+                        record, added = self.audio_cache.commit_backup(
+                            self.store, audio.snapshot, info, self.root, cancelled)
+                    else:
+                        record, added = self.store.copy_source(audio.path, info, cancelled, expected_hash=audio.digest)
+                    results.append((record, added, tr('已备份' if added else '已重复')))
+                except InterruptedError:
+                    raise
+                except (OSError, ValueError) as exc:
+                    results.append(exc)
+        return results
+
+    def record_backup_result(self, candidate, outcome, identities, logs):
+        from .library import identity_key
+        record, added, state = outcome
+        row = candidate.row
+        name, signature = candidate.path.name, row['source_signature']
+        self.retry_sources.pop(name, None)
+        row['state'] = state
+        if record is None:
+            if not self.shared and state == tr('回退后暂不收录'):
+                self.excluded[name] = signature
+            else:
+                identity = self.experience.tracker.identity if self.experience else {}
+                self.denied[name] = ((self.store.session_id, identity_key(identity), signature), state)
+            return
+        if self.library:
+            self.library.observe(self.store, record, name, added)
+        target = self.store.folder / record.filename
+        self.committed[name] = (signature, target)
+        if added:
+            self.duplicate_commits.pop(name, None)
+            logs.append(tr('已备份：{0} → {1}', name, record.filename))
+        else:
+            self.duplicate_commits[name] = (signature, state)
+        if not self.shared and self.residual:
+            self.residual.proof(name, identities[name], self.store, record)
+        row['backup_path'] = str(target)
+
+    def backup_error(self, row, exc, logs):
+        row['state'] = tr('稍后重试')
+        if 'source_signature' in row:
+            # A broken file must not occupy one of the next batch's slots.
+            self.retry_sources[row['name']] = row['source_signature'], time.monotonic() + 2
+        key = row['name'], str(exc)
+        if key not in self.error_signatures:
+            logs.append(f"{row['name']}：{exc}")
+            self.error_signatures.add(key)
 
     def session_info(self):
         from .experience import read_experience

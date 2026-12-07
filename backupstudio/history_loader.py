@@ -69,11 +69,12 @@ def stream_history(root, emit, cancelled=lambda: False, days=7, cache_folder=Non
         except OSError:
             signature = []
         saved = cache.get(str(folder), {})
-        if isinstance(saved, dict) and saved.get('stamp') == json.loads(json.dumps(signature)) and isinstance(saved.get('item'), dict):
+        if (isinstance(saved, dict) and saved.get('stamp') == json.loads(json.dumps(signature))
+                and isinstance(saved.get('item'), dict) and 'fetch_error' in saved['item']):
             item = saved['item']
             updated[str(folder)] = saved
         else:
-            item = basic_entry(folder)
+            item = dict(basic_entry(folder), fetch_error='')
             pending.append((folder, signature))
         publish(item)
     if batch:
@@ -83,7 +84,7 @@ def stream_history(root, emit, cancelled=lambda: False, days=7, cache_folder=Non
     for folder, signature in pending:
         if cancelled():
             raise InterruptedError(tr('历史加载已停止'))
-        item = basic_entry(folder)
+        item = dict(basic_entry(folder), fetch_error='')
         try:
             index = json.loads((folder / 'index.json').read_text(encoding='utf-8'))
             if not isinstance(index, dict) or not isinstance(index.get('files'), list):
@@ -109,7 +110,8 @@ def stream_history(root, emit, cancelled=lambda: False, days=7, cache_folder=Non
             if item.get('session_id') and info.get('session_id') == item['session_id']:
                 for key in ('name', 'server_id', 'place_id', 'universe_id', 'description'):
                     item[key] = str(info.get(key) or item[key])
-                item['status'] = {'ready': tr('已识别'), 'error': tr('待重试'), 'pending': tr('获取中')}.get(info.get('status'), tr('未识别'))
+                item['status'] = {'ready': tr('已识别'), 'error': tr('获取失败'), 'pending': tr('获取中')}.get(info.get('status'), tr('未识别'))
+                item['fetch_error'] = str(info.get('error') or '')
         except (OSError, ValueError, AttributeError):
             pass
         updated[str(folder)] = dict(stamp=signature, item=item)

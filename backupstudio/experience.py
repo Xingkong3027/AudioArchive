@@ -11,6 +11,7 @@ import tempfile
 import time
 import uuid
 from .storage import atomic_json
+from .experience_retry import failure_for, requested_fields, retry_allowed, save_outcomes
 
 SIDECARS = {"experience.json", "experience.png", "folder.ico", "desktop.ini", "visits.json"}
 LANGUAGES = [(tr('不修改请求语言'), ""), (tr('简体中文'), "zh-CN"), (tr('繁體中文'), "zh-TW"),
@@ -234,7 +235,6 @@ class ExperienceArchive:
             self.generation = uuid.uuid4().hex
             for entry in self.entries.values():
                 entry["inflight"] = False
-                entry["due"] = 0
 
     def before_scan(self, engine, now, logs, enabled=True):
         if not enabled or not self.settings.experience_enabled:
@@ -308,7 +308,7 @@ class ExperienceArchive:
                         "server_id": "", "place_id": "", "universe_id": "",
                         "name": "", "description": "", "base_folder": store.folder.name}
                 atomic_json(store.folder / "experience.json", data)
-            entry = self.entries[store.session_id] = {"store": store, "data": data, "due": 0, "inflight": False}
+            entry = self.entries[store.session_id] = {"store": store, "data": data, "inflight": False}
         else:
             entry["store"] = store
         data = entry["data"]
@@ -321,47 +321,36 @@ class ExperienceArchive:
             data['universe_id'] = identity['universe_id']
             atomic_json(store.folder / 'experience.json', data)
 
-    def jobs(self):
-        if not self.settings.experience_enabled or not (self.settings.api_info or self.settings.api_cover):
+    def jobs(self, only=None):
+        rules = self.settings
+        if not rules.experience_enabled or not (rules.api_info or rules.api_cover):
             return []
-        now = time.monotonic()
+        now = time.time()
         jobs = []
         for sid, entry in self.entries.items():
-            data = entry["data"]
-            if not data.get("place_id") or entry["inflight"] or entry["due"] > now:
+            if (only is not None and sid != only) or entry['inflight']:
                 continue
-            force = entry.get('force_refresh', False)
-            info_on = self.settings.api_info and (force or self.settings.auto_update_info)
-            cover_on = self.settings.api_cover and (force or self.settings.auto_update_cover)
-            if not force:
-                if data.get('status') == 'error' and not self.settings.experience_auto_retry:
-                    info_on = cover_on = False
-                elif data.get('status') == 'ready':
-                    info_saved = bool(data.get('name')) and data.get('details_status') != 'error'
-                    cover_saved = not cover_on or (data.get('icon_status') != 'error' and
-                                                   (entry['store'].folder / 'experience.png').is_file())
-                    if entry['store'].layout.get('mode') in ('experience', 'shared_identity'):
-                        ttl = self.settings.experience_cache_hours * 3600
-                        wall_time = time.time()
-                        info_saved = (info_saved and data.get('language') == self.settings.experience_language and
-                                      0 <= wall_time - data.get('info_fetched_at', data.get('fetched_at', 0)) < ttl)
-                        cover_saved = (cover_saved and
-                                       0 <= wall_time - data.get('cover_fetched_at', data.get('fetched_at', 0)) < ttl)
-                    info_on = info_on and not info_saved
-                    cover_on = cover_on and not cover_saved
-            resolve_only = not (info_on or cover_on) and not data.get('universe_id')
-            if not (info_on or cover_on or resolve_only):
+            data = entry['data']
+            if not data.get('place_id'):
                 continue
-            if resolve_only and entry.get('failures') and not self.settings.experience_auto_retry:
+            manual = entry.get('force_refresh', False)
+            current = sid == self.current_session_id
+            if manual:
+                fields = {field for field, enabled in (('info', rules.api_info), ('cover', rules.api_cover)) if enabled}
+            else:
+                fields = requested_fields(rules, data, entry['store'].folder, now, refresh=current)
+                fields = {field for field in fields if retry_allowed(rules, data, field, now, reset_allowed=current)}
+            if not fields:
                 continue
+            force = manual or any(failure_for(data, field).get('manual') for field in fields)
             token = uuid.uuid4().hex
             entry.update(inflight=True, token=token)
-            jobs.append({"session_id": sid, "token": token, "generation": self.generation,
-                         "place_id": data["place_id"], "universe_id": data.get("universe_id", ""),
-                         "server_id": data["server_id"], "visit_id": data.get('latest_visit_id'),
-                         "language": self.settings.experience_language,
-                         "api_info": info_on, "api_cover": cover_on, "resolve_only": resolve_only,
-                         "force_refresh": entry.pop('force_refresh', False)})
+            entry.pop('force_refresh', None)
+            jobs.append(dict(session_id=sid, token=token, generation=self.generation,
+                             place_id=data['place_id'], universe_id=data.get('universe_id', ''),
+                             server_id=data.get('server_id', ''), visit_id=data.get('latest_visit_id'),
+                             language=rules.experience_language, api_info='info' in fields, api_cover='cover' in fields,
+                             resolve_only='universe' in fields, force_refresh=force))
         return jobs
 
     def apply_result(self, result):
@@ -376,36 +365,41 @@ class ExperienceArchive:
         if (current.get("server_id") != job["server_id"] or current.get("place_id") != job["place_id"]
                 or current.get('latest_visit_id') != job.get('visit_id')):
             return None
-        resolved = str(result.get("resolved_universe", ""))
-        if resolved.isdigit() and not current.get('universe_id'):
-            data["universe_id"] = resolved
-        elif current.get('universe_id'):
+        outcomes = {}
+        resolved = str(result.get('resolved_universe') or '')
+        if current.get('universe_id'):
             data['universe_id'] = current['universe_id']
             if resolved.isdigit() and resolved != data['universe_id']:
-                return None
+                result = dict(error=tr('API 返回的 Universe ID 与会话记录不一致'))
+        elif resolved.isdigit():
+            data['universe_id'] = resolved
+        if data.get('universe_id'):
+            outcomes['universe'] = ''
+        elif job.get('resolve_only'):
+            outcomes['universe'] = result.get('error') or tr('暂时无法根据 Place ID 获取 Universe ID')
         if job.get('resolve_only'):
-            if not data.get('universe_id'):
-                self.defer_retry(entry, result)
-                return None
             data['decorated'] = store.layout.get('mode') == 'shared_identity'
-            entry.update(failures=0, due=0)
+            save_outcomes(self.settings, data, outcomes, result.get('retry_after', 0),
+                          reset_allowed=store.session_id == self.current_session_id)
             atomic_json(store.folder / 'experience.json', data)
             return store
+
         info = result.get('info') or {}
         wanted_info, wanted_cover = job.get('api_info', True), job.get('api_cover', True)
-        if wanted_info and info.get('name') and str(info.get('universe_id')) == data.get('universe_id'):
-            data.update({key: info[key] for key in ('name', 'description', 'creator', 'root_place_id') if key in info},
-                        details_status='ready', language=job['language'])
+        valid_info = bool(info.get('name') and str(info.get('universe_id')) == data.get('universe_id'))
         old_applied = dict(data.get('applied_info') or {})
         import hashlib
         initial_cover = not (store.folder / 'experience.png').exists()
-        errors = []
-        if wanted_info and info.get('name'):
-            data['info_fetched_at'] = result.get('info_fetched_at') or result.get('fetched_at') or time.time()
-            data['details_status'] = 'ready'
-        elif wanted_info:
-            errors.append(result.get('details_error') or result.get('error') or tr('体验资料暂不可用'))
-            data['details_status'] = 'error'
+        if wanted_info:
+            if valid_info:
+                data.update({key: info[key] for key in ('name', 'description', 'creator', 'root_place_id') if key in info},
+                            details_status='ready', language=job['language'])
+                data['info_fetched_at'] = result.get('info_fetched_at') or result.get('fetched_at') or time.time()
+                outcomes['info'] = ''
+            else:
+                outcomes['info'] = (result.get('details_error') or result.get('error') or
+                                    tr('API 返回的体验信息为空或与会话 ID 不匹配'))
+                data['details_status'] = 'error'
         if wanted_cover:
             try:
                 raw = result.get('image')
@@ -419,12 +413,15 @@ class ExperienceArchive:
                     if store.layout.get('mode') == 'shared_identity':
                         repair_folder_icon(store.folder)
                 data.update(icon_status='ready', cover_fetched_at=result.get('cover_fetched_at') or result.get('fetched_at') or time.time())
+                outcomes['cover'] = ''
             except (OSError, ValueError, KeyError) as exc:
-                errors.append(str(exc)); data['icon_status'] = 'error'
-        if errors:
-            data.update(status='error', error='; '.join(dict.fromkeys(errors)))
+                outcomes['cover'] = str(exc)
+                data['icon_status'] = 'error'
+        save_outcomes(self.settings, data, outcomes, result.get('retry_after', 0), manual=job.get('force_refresh', False),
+                      reset_allowed=store.session_id == self.current_session_id)
+        if any(outcomes.values()):
             fallback = result.get('fallback_info') or {}
-            if wanted_info and not info.get('name') and fallback.get('name') and str(fallback.get('universe_id')) == data.get('universe_id'):
+            if wanted_info and not valid_info and fallback.get('name') and str(fallback.get('universe_id')) == data.get('universe_id'):
                 data.update({key: fallback[key] for key in ('name', 'description', 'creator', 'root_place_id') if key in fallback})
                 data.update(cache_hit=True, fetched_at=result.get('fetched_at', 0), stale_cache=True)
             if wanted_cover and result.get('fallback_image') and not (store.folder / 'experience.png').exists():
@@ -434,11 +431,9 @@ class ExperienceArchive:
                     atomic_bytes(store.folder / 'folder.ico', ico)
                 except (OSError, ValueError):
                     pass
-            self.defer_retry(entry, result)
         else:
-            data.update(status='ready', error='', stale_cache=False, cache_hit=bool(result.get('cache_hit')),
+            data.update(stale_cache=False, cache_hit=bool(result.get('cache_hit')),
                         fetched_at=result.get('fetched_at') or time.time(), updated_at=dt.datetime.now().astimezone().isoformat())
-            entry.update(failures=0, due=0)
         if store.layout.get('mode') == 'experience':
             if not old_applied.get('name') and data.get('name'):
                 data['applied_info'] = {k: data[k] for k in ('name', 'description', 'creator', 'root_place_id') if k in data}
@@ -457,20 +452,25 @@ class ExperienceArchive:
             hide_auxiliary(store.folder, True)
         return store
 
-    def defer_retry(self, entry, result):
-        entry['failures'] = min(6, entry.get('failures', 0) + 1)
-        delay = min(900, self.settings.experience_retry_seconds * 2 ** (entry['failures'] - 1))
-        entry['due'] = time.monotonic() + max(delay, result.get('retry_after', 0))
-
     def retry(self, store):
         data = read_experience(store)
         if not data.get("place_id") or (not data.get("server_id") and store.layout.get("mode") not in ('experience', 'shared_identity')):
             raise ValueError(tr('此会话没有可靠的 Roblox 体验记录，不能用当前游戏的信息补写历史会话。'))
         entry = self.entries.setdefault(store.session_id, {"store": store, "data": data})
-        entry.update(store=store, data=data, inflight=False, due=0, force_refresh=True, failures=0)
-        data.update(status="pending", error="")
+        entry.update(store=store, data=data, inflight=False, force_refresh=True)
+        data.update(status="pending", error="", fetch_failures={})
         atomic_json(store.folder / "experience.json", data)
-        return self.jobs()
+        return self.jobs(only=store.session_id)
+
+    def decoration_ready(self, entry, protected):
+        store, data = entry['store'], entry['data']
+        mode = store.layout.get('mode', 'time')
+        if mode == 'shared_identity' or (mode != 'experience' and data.get('status') == 'error' and self.settings.api_cover):
+            return False
+        return (not data.get('decorated') and store.folder not in protected
+                and (data.get('name') or data.get('universe_id') or (store.folder / 'folder.ico').exists())
+                and (not data.get('decoration_error') or self.settings.experience_auto_retry)
+                and entry.get('decorate_due', 0) <= time.monotonic())
 
     def decorate(self, engine, protected):
         renames = []
@@ -478,16 +478,7 @@ class ExperienceArchive:
             return renames
         for entry in list(self.entries.values()):
             store, data = entry["store"], entry["data"]
-            if store.layout.get('mode') == 'shared_identity':
-                continue
-            if store.layout.get('mode') != 'experience' and data.get('status') == 'error' and self.settings.api_cover:
-                continue
-            if (not (data.get('name') or data.get('universe_id') or (store.folder / 'folder.ico').exists())
-                    or data.get('decorated') or store.folder in protected):
-                continue
-            if data.get("decoration_error") and not self.settings.experience_auto_retry:
-                continue
-            if entry.get("decorate_due", 0) > time.monotonic():
+            if not self.decoration_ready(entry, protected):
                 continue
             old = store.folder
             try:

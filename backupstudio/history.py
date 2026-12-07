@@ -30,7 +30,8 @@ def history_entries(root, cancelled=lambda: False):
                 if info.get("session_id") == item["session_id"]:
                     for key in ("name", "server_id", "place_id", "universe_id", "description"):
                         item[key] = str(info.get(key) or item[key])
-                    item["status"] = {"ready": tr('已识别'), "error": tr('待重试'), "pending": tr('获取中')}.get(info.get("status"), tr('未识别'))
+                    item["status"] = {"ready": tr('已识别'), "error": tr('获取失败'), "pending": tr('获取中')}.get(info.get("status"), tr('未识别'))
+                    item['fetch_error'] = str(info.get('error') or '')
             except (OSError, ValueError, TypeError, AttributeError):
                 pass
         except (OSError, ValueError, TypeError, KeyError, AttributeError):
@@ -89,6 +90,13 @@ class SessionFilter(QSortFilterProxyModel):
         return (data.get('kind', 'time') == self.kind and (not self.day or self.day == data['day'])
                 and self.query in ' '.join(str(value) for value in data.values()).casefold())
 
+    def apply(self, query, day):
+        self.beginFilterChange()
+        self.query, self.day = query.casefold().strip(), day
+        self.endFilterChange()
+
+
+class SharedSessionFilter(SessionFilter):
     def lessThan(self, left, right):
         source = self.sourceModel()
         a = source.index(left.row(), 0).data(Qt.ItemDataRole.UserRole)
@@ -99,13 +107,9 @@ class SessionFilter(QSortFilterProxyModel):
             return all_b if self.sortOrder() == Qt.SortOrder.DescendingOrder else all_a
         return super().lessThan(left, right)
 
-    def apply(self, query, day):
-        self.beginFilterChange()
-        self.query, self.day = query.casefold().strip(), day
-        self.endFilterChange()
-
 
 class HistoryDialog(QDialog):
+    session_filter = SessionFilter
     chosen = Signal(object)
     refresh_requested = Signal()
     all_requested = Signal()
@@ -168,7 +172,7 @@ class HistoryDialog(QDialog):
         splitter.addWidget(self.dates)
         self.model = QStandardItemModel(self)
         self.model.setHorizontalHeaderLabels([tr('日期 / 时间'), tr('体验'), tr('音频'), tr('状态')])
-        self.proxy = SessionFilter(self)
+        self.proxy = self.session_filter(self)
         self.proxy.setSourceModel(self.model)
         self.table = QTableView()
         self.table.setModel(self.proxy)
@@ -448,6 +452,10 @@ class HistoryDialog(QDialog):
             self.cover.setPixmap(pixmap.scaled(100, 100, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation))
         else:
             self.cover.setText(tr('暂无体验封面'))
+        description = data['description']
+        if data.get('fetch_error'):
+            reason = tr('获取失败：{0}', data['fetch_error'])
+            description = '\n\n'.join(part for part in (reason, description) if part)
         if 'shared_scope' in data:
             key, visit = data['shared_scope']
             content = tr('{0}\n\n{1} 个音频 · {2}', data['name'], data['count'], data['status'])
@@ -456,16 +464,16 @@ class HistoryDialog(QDialog):
                     content += '\n' + tr('{0} 次进入', data['visits'])
                 content += '\n\n' + tr('Universe ID: {0}\nPlace ID: {1}\n服务器 ID: {2}',
                                           data['universe_id'] or '—', data['place_id'] or '—', data['server_id'] or '—')
-                if data['description']:
-                    content += '\n\n' + data['description']
+                if description:
+                    content += '\n\n' + description
             self.details.setPlainText(content)
             return
         if data.get('kind') == 'experience':
             self.details.setPlainText(tr('{0}\n\n{1} 个独立音频 · {2} 次进入\n{3} 个还原点\n\nUniverse ID: {4}\n最近 Place ID: {5}\n\n{6}',
                 data['name'], data['count'], data.get('visits', 0), data.get('restore_count', 0), data['universe_id'] or '—',
-                data['place_id'] or '—', data['description']))
+                data['place_id'] or '—', description))
             return
-        self.details.setPlainText(tr('{0}\n\n{1} 个音频 · {2}\n\nPlace ID: {3}\nUniverse ID: {4}\n服务器 ID: {5}\n\n{6}', data['name'], data['count'], data['status'], data['place_id'] or '—', data['universe_id'] or '—', data['server_id'] or '—', data['description']))
+        self.details.setPlainText(tr('{0}\n\n{1} 个音频 · {2}\n\nPlace ID: {3}\nUniverse ID: {4}\n服务器 ID: {5}\n\n{6}', data['name'], data['count'], data['status'], data['place_id'] or '—', data['universe_id'] or '—', data['server_id'] or '—', description))
 
     def choose(self, folder):
         self.chosen.emit(folder)

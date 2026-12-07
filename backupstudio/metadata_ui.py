@@ -3,6 +3,7 @@ from dataclasses import replace
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QFormLayout, QLabel, QCheckBox,
     QComboBox, QDialog, QTabWidget, QScrollArea, QPushButton, QLineEdit, QFileDialog, QDialogButtonBox, QProgressBar)
+from .config import archive_transfer_options
 from .i18n import tr, current_language
 from .naming import NAMING_MODES, prepared_record, requested_name
 
@@ -81,44 +82,49 @@ def scroll_page(widget):
     return scroll
 
 
-class DetailedExportDialog(QDialog):
-    def __init__(self, settings, count, destination, parent=None):
+class ArchiveTransferPreferences(QWidget):
+    def __init__(self, settings, *, clipboard, parent=None):
         super().__init__(parent)
-        self.setWindowTitle(tr('详细另存为'))
-        self.resize(640, 510)
+        self.clipboard = clipboard
+        saved = settings.archive_copy_options if clipboard else settings.archive_export_options
+        options = archive_transfer_options(saved, settings.filename_mode, clipboard=clipboard)
         layout = QVBoxLayout(self)
-        label = QLabel(tr('另存为 {0} 个音频；在目标位置新建独立目录。', count))
-        label.setWordWrap(True); layout.addWidget(label)
-        row = QHBoxLayout()
-        self.destination = QLineEdit(destination)
-        row.addWidget(self.destination, 1)
-        browse = QPushButton(tr('选择…')); browse.clicked.connect(self.choose)
-        row.addWidget(browse); layout.addLayout(row)
-        tabs = QTabWidget(); layout.addWidget(tabs, 1)
-        files = QWidget(); form = QFormLayout(files)
-        self.keep_json = QCheckBox(tr('保留 JSON（仅包含此次导出的音频）')); self.keep_json.setChecked(True)
-        self.keep_png = QCheckBox(tr('保留 PNG 体验封面')); self.keep_png.setChecked(True)
-        self.keep_icon = QCheckBox(tr('保留 ICO 与 INI 文件夹图标')); self.keep_icon.setChecked(True)
-        for box in (self.keep_json, self.keep_png, self.keep_icon):
-            form.addRow(box)
-        self.naming = NamingOptions(settings); form.addRow(self.naming)
-        naming_hint = QLabel(tr('默认保留原文件名。开启重命名后仅更改导出副本，并同步 JSON 索引。\n编号和日期沿用原备份，歌名保留原歌曲名。缺少体验名称时使用 Place ID 或“未识别体验”。'))
-        naming_hint.setWordWrap(True); form.addRow(naming_hint)
-        hint = QLabel(tr('全部或选中范围以打开此窗口时的列表为准。\nJSON 会重新生成索引与校验值；ICO 与 INI 使用相对路径。\n没有保存过的体验封面或资料会跳过，不借用当前游戏的信息。'))
-        hint.setWordWrap(True); form.addRow(hint)
+        tabs = QTabWidget()
+        layout.addWidget(tabs, 1)
+        files = QWidget()
+        form = QFormLayout(files)
+        self.sidecars = {}
+        if not clipboard:
+            self.destination = QLineEdit(options['directory'])
+            self.destination.setPlaceholderText(tr('留空时选择导出目录'))
+            browse = QPushButton(tr('选择…'))
+            browse.clicked.connect(self.choose)
+            row = QHBoxLayout()
+            row.addWidget(self.destination, 1)
+            row.addWidget(browse)
+            form.addRow(tr('导出目录'), row)
+            for key, label in (('json', '保留 JSON（仅包含此次导出的音频）'),
+                               ('png', '保留 PNG 体验封面'), ('icon', '保留 ICO 与 INI 文件夹图标')):
+                box = QCheckBox(tr(label))
+                box.setChecked(options[key])
+                self.sidecars[key] = box
+                form.addRow(box)
+        self.naming = NamingOptions(replace(settings, filename_mode=options['rename_mode']))
+        if clipboard:
+            self.naming.enabled.setText(tr('重命名复制的音频'))
+        self.naming.enabled.setChecked(options['rename'])
+        self.naming.preserve_manual.setChecked(options['preserve_manual'])
+        form.addRow(self.naming)
         tabs.addTab(scroll_page(files), tr('文件'))
-        tags_page = QWidget(); tag_layout = QVBoxLayout(tags_page)
-        self.tags = TagOptions(replace(settings, metadata_enabled=False))
-        self.tags.enabled.setText(tr('修改导出副本的元数据'))
-        tag_layout.addWidget(self.tags)
-        tag_hint = QLabel(tr('只修改此次导出的副本，原备份保持原样。使用该会话已保存的体验资料。\n已有元数据也可以选择再次覆盖；缺少资料的字段会跳过并报告。'))
-        tag_hint.setWordWrap(True); tag_layout.addWidget(tag_hint); tag_layout.addStretch()
-        tabs.addTab(scroll_page(tags_page), tr('元数据'))
-        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel)
-        buttons.button(QDialogButtonBox.StandardButton.Save).setText(tr('另存为'))
-        buttons.button(QDialogButtonBox.StandardButton.Cancel).setText(tr('取消'))
-        buttons.accepted.connect(self.accept); buttons.rejected.connect(self.reject)
-        layout.addWidget(buttons)
+
+        self.tags = TagOptions(replace(settings, metadata_enabled=options['metadata_enabled'],
+                                       metadata_fields=options['fields'], comment_parts=options['comment_parts']))
+        self.tags.enabled.setText(tr('修改副本元数据') if clipboard else tr('修改导出副本的元数据'))
+        tabs.addTab(scroll_page(self.tags), tr('元数据'))
+        self.skip = QCheckBox(tr('不再弹出此窗口'))
+        self.skip.setChecked(options['skip_dialog'])
+        self.skip.setToolTip(tr('可在设置中的复制与导出重新显示此窗口。'))
+        layout.addWidget(self.skip)
 
     def choose(self):
         path = QFileDialog.getExistingDirectory(self, tr('选择导出目录'), self.destination.text())
@@ -126,8 +132,49 @@ class DetailedExportDialog(QDialog):
             self.destination.setText(path)
 
     def options(self):
-        return dict(json=self.keep_json.isChecked(), png=self.keep_png.isChecked(), icon=self.keep_icon.isChecked(),
-                    tags=self.tags.policy(), rename=self.naming.enabled.isChecked(), rename_mode=self.naming.mode.currentData(), preserve_manual=self.naming.preserve_manual.isChecked())
+        return archive_transfer_options(dict(
+            directory='' if self.clipboard else self.destination.text().strip(),
+            skip_dialog=self.skip.isChecked(),
+            rename=self.naming.enabled.isChecked(), rename_mode=self.naming.mode.currentData(),
+            preserve_manual=self.naming.preserve_manual.isChecked(),
+            metadata_enabled=self.tags.enabled.isChecked(),
+            fields={key: mode.currentData() for key, (box, mode) in self.tags.fields.items() if box.isChecked()},
+            comment_parts=[key for key, box in self.tags.comment_boxes.items() if box.isChecked()],
+            **{key: box.isChecked() for key, box in self.sidecars.items()},
+        ), self.naming.mode.currentData(), clipboard=self.clipboard)
+
+
+class DetailedExportDialog(QDialog):
+    def __init__(self, settings, count, destination, parent=None, *, clipboard=False):
+        super().__init__(parent)
+        self.setWindowTitle(tr('高级复制音频' if clipboard else '详细另存为'))
+        self.resize(640, 510)
+        layout = QVBoxLayout(self)
+        label = QLabel(tr('复制 {0} 个音频；名称与标签设置只用于副本。', count) if clipboard else
+                       tr('另存为 {0} 个音频；在目标位置新建独立目录。', count))
+        label.setWordWrap(True)
+        layout.addWidget(label)
+        self.preferences = ArchiveTransferPreferences(settings, clipboard=clipboard)
+        self.naming = self.preferences.naming
+        self.tags = self.preferences.tags
+        if not clipboard:
+            self.destination = self.preferences.destination
+            if not self.destination.text():
+                self.destination.setText(destination)
+            self.keep_json = self.preferences.sidecars['json']
+            self.keep_png = self.preferences.sidecars['png']
+            self.keep_icon = self.preferences.sidecars['icon']
+        layout.addWidget(self.preferences, 1)
+        role = QDialogButtonBox.StandardButton.Ok if clipboard else QDialogButtonBox.StandardButton.Save
+        buttons = QDialogButtonBox(role | QDialogButtonBox.StandardButton.Cancel)
+        buttons.button(role).setText(tr('复制' if clipboard else '另存为'))
+        buttons.button(QDialogButtonBox.StandardButton.Cancel).setText(tr('取消'))
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+
+    def options(self):
+        return self.preferences.options()
 
 
 class HistoryRenameDialog(QDialog):

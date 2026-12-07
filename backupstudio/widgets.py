@@ -420,7 +420,10 @@ class FileFilter(QSortFilterProxyModel):
             return True
         if 'group_order' in row and row['group_id'] in self.collapsed and not self.query:
             return False
-        if self.playlist and not any(p[0] == self.playlist for p in row.get('playlists', ())):
+        playlists = row.get('playlists', ())
+        if self.playlist == '@unassigned':
+            return not playlists and self.matches_audio(row)
+        if self.playlist and not any(p[0] == self.playlist for p in playlists):
             return False
         return self.matches_audio(row)
 

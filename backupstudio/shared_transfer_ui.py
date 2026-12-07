@@ -29,8 +29,8 @@ class SharedTransferPreferences(QWidget):
         form.addRow(tr('所有音频的体验资料来源'), self.source)
         if experience:
             form.setRowVisible(self.source, False)
-        self.directory = QLineEdit(options['directory'], self)
         if not clipboard:
+            self.directory = QLineEdit(options['directory'], self)
             line = QHBoxLayout()
             self.directory.setPlaceholderText(tr('留空时选择导出目录'))
             line.addWidget(self.directory, 1)

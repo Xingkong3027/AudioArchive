@@ -4,6 +4,8 @@ import json
 import os
 from .storage import atomic_json
 
+FILENAME_MODES = ('date_title', 'date_game_title', 'game_number_title', 'number_title', 'number_game_title')
+
 
 def shared_transfer_options(value):
     value = value if isinstance(value, dict) else {}
@@ -27,6 +29,22 @@ def shared_transfer_options(value):
     )
 
 
+def archive_transfer_options(value, filename_mode, *, clipboard=False):
+    value = value if isinstance(value, dict) else {}
+    common = shared_transfer_options(value)
+    mode = value.get('rename_mode')
+    return dict(
+        directory='' if clipboard else common['directory'],
+        skip_dialog=common['skip_dialog'],
+        metadata_enabled=common['metadata_enabled'], fields=common['fields'],
+        comment_parts=common['comment_parts'],
+        rename=value.get('rename') is True,
+        rename_mode=mode if mode in FILENAME_MODES else filename_mode,
+        preserve_manual=value.get('preserve_manual') is not False,
+        **{key: not clipboard and value.get(key) is not False for key in ('json', 'png', 'icon')},
+    )
+
+
 @dataclass
 class Settings:
     source: str
@@ -37,8 +55,12 @@ class Settings:
     backup_layout: str = 'time'
     shared_appearance: str = 'hash'
     shared_playlist_color_priority: str = 'small'
+    archive_playlist_color_priority: str = 'small'
     shared_copy_options: dict = field(default_factory=dict)
     shared_export_options: dict = field(default_factory=dict)
+    advanced_copy: bool = False
+    archive_copy_options: dict = field(default_factory=dict)
+    archive_export_options: dict = field(default_factory=dict)
     restore_enabled: bool = True
     restore_count: int = 10
     api_info: bool = True
@@ -64,6 +86,7 @@ class Settings:
     audio_cache_mb: int = 2048
     waveform_loading: str = 'visible'
     cover_loading: str = 'visible'
+    experience_cover_fallback: bool = True
     memory_playback: bool = False
     memory_limit_mb: int = 512
     experience_enabled: bool = True
@@ -71,6 +94,8 @@ class Settings:
     experience_language: str = ""
     experience_auto_retry: bool = True
     experience_retry_seconds: int = 15
+    experience_retry_limit: int = 3
+    experience_retry_reset: str = 'manual'
     experience_cache_hours: int = 24
     ui_language: str = "auto"
     auto_scroll: bool = True
@@ -110,6 +135,8 @@ class Settings:
             defaults.shared_appearance = 'hash'
         if defaults.shared_playlist_color_priority not in ('small', 'large'):
             defaults.shared_playlist_color_priority = 'small'
+        if defaults.archive_playlist_color_priority not in ('small', 'large'):
+            defaults.archive_playlist_color_priority = 'small'
         defaults.shared_copy_options = shared_transfer_options(defaults.shared_copy_options)
         defaults.shared_export_options = shared_transfer_options(defaults.shared_export_options)
         if defaults.backup_layout in ('experience', 'shared') and not defaults.experience_enabled:
@@ -130,11 +157,16 @@ class Settings:
             if getattr(defaults, key) not in ('visible', 'all'):
                 setattr(defaults, key, 'visible')
         defaults.experience_retry_seconds = max(5, min(3600, defaults.experience_retry_seconds))
+        defaults.experience_retry_limit = max(0, min(50, defaults.experience_retry_limit))
+        if defaults.experience_retry_reset not in ('manual', 'visit', 'hour', 'day'):
+            defaults.experience_retry_reset = 'manual'
         defaults.experience_cache_hours = max(1, min(720, defaults.experience_cache_hours))
         if defaults.history_days not in (0, 7, 15, 30):
             defaults.history_days = 7
-        if defaults.filename_mode not in ('date_title', 'date_game_title', 'game_number_title', 'number_title', 'number_game_title'):
+        if defaults.filename_mode not in FILENAME_MODES:
             defaults.filename_mode = 'game_number_title'
+        defaults.archive_copy_options = archive_transfer_options(defaults.archive_copy_options, defaults.filename_mode, clipboard=True)
+        defaults.archive_export_options = archive_transfer_options(defaults.archive_export_options, defaults.filename_mode)
         defaults.metadata_fields = {k: v for k, v in defaults.metadata_fields.items()
                                     if k in ('album', 'title', 'artist', 'date', 'comment', 'cover')
                                     and (v in ('fill', 'replace') or (k == 'comment' and v == 'append'))}

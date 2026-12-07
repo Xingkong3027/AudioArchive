@@ -161,7 +161,7 @@ class AudioCache:
             original.release()
             raise
 
-    def acquire(self, source, cancelled=lambda: False, expected_hash=""):
+    def acquire(self, source, cancelled=lambda: False, expected_hash="", *, source_signature=None):
         source = Path(source)
         # A background cover capture must not lock out playback of other files.
         with self.waiting(self.capture_lock(source), cancelled):
@@ -172,6 +172,8 @@ class AudioCache:
             self._directories()
             before = source.stat()
             signature = self.signature(before)
+            if source_signature is not None and signature != source_signature:
+                raise OSError(tr('文件在载入缓存前发生变化，请重试'))
             with self.lock:
                 memo = self.sources.get(str(source))
             if memo and memo[0] == signature and (not expected_hash or expected_hash == memo[1]):
@@ -276,10 +278,12 @@ class AudioCache:
             self.pending_refs[str(pending)] = snapshot.digest
         record, added = store.copy_source(snapshot.path, metadata, cancelled, source_name=snapshot.original_name,
                                          source_mtime_ns=snapshot.mtime_ns, expected_hash=snapshot.digest)
-        self.remember(store.folder / record.filename, record.sha256)
-        pending.unlink()
-        with self.lock:
-            self.pending_refs.pop(str(pending), None)
+        def release_outbox():
+            self.remember(store.folder / record.filename, record.sha256)
+            pending.unlink(missing_ok=True)
+            with self.lock:
+                self.pending_refs.pop(str(pending), None)
+        store.after_backup_index(release_outbox)
         return record, added
 
     def recover_backups(self, root, current=None, cancelled=lambda: False):

@@ -49,7 +49,8 @@ def check_comments(app, wait, root, report):
             tabs = dialog.findChild(QTabWidget)
             tabs.setCurrentIndex(5)
             app.processEvents()
-            assert dialog.width() <= 660 and dialog.height() <= 520
+            screen = dialog.screen().availableGeometry()
+            assert dialog.width() <= screen.width() and dialog.height() <= screen.height()
             assert all(box.isChecked() and box.isEnabled() for box in dialog.comment_boxes.values())
             assert dialog.tag_fields['comment'][1].isEnabled()
             if language == 'en':

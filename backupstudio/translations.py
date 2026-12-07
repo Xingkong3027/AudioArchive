@@ -909,3 +909,50 @@ ENGLISH.update({
 })
 
 ENGLISH['黑名单'] = 'Blacklisted'
+
+ENGLISH.update({
+    '最多重试次数': 'Maximum retries',
+    '重试次数重置': 'Reset retry count',
+    '不重置（直到手动）': 'Only on manual refresh',
+    '每次进入会话': 'On each visit',
+    '每 1 小时': 'After 1 hour',
+    '每 24 小时': 'After 24 hours',
+    '重试次数不含首次请求。按时间重置从最近一次失败算起，“重新获取”会立即重置。':
+        'The first request does not count as a retry. Timed resets start at the last failure. Refresh resets the count immediately.',
+    '自动更新只用于已有资料。对应 API 开启时，缺少的体验信息与封面仍会自动获取。体验 ID 随进入记录更新。':
+        'Auto-update refreshes saved data. Missing details or artwork are fetched when the corresponding API is enabled. IDs follow the latest visit.',
+    '等待 Roblox API 响应超时': 'The Roblox API request timed out',
+    'HTTP {0}：{1}': 'HTTP {0}: {1}',
+    'API 返回的 Universe ID 与会话记录不一致': 'The API returned a Universe ID that differs from this session',
+    'API 返回的体验信息为空或与会话 ID 不匹配': 'The API returned missing details or a mismatched experience ID',
+    '获取失败': 'Fetch failed',
+    '获取失败：{0}': 'Fetch failed: {0}',
+    '<p>获取失败：{0}</p>': '<p>Fetch failed: {0}</p>',
+    '这个旧会话未记录具体失败原因': 'This older session has no saved failure details',
+    '<p>已达到自动重试上限（{0} 次）。可手动重新获取。</p>': '<p>Automatic retry limit reached ({0}). Refresh to try again.</p>',
+    '<p>自动重试间隔为 {0} 秒，限流时会延长。</p>': '<p>Retries wait {0} seconds or longer when the API applies a rate limit.</p>',
+    '<p>可手动重新获取。</p>': '<p>Refresh to try again.</p>',
+    '<p>等待获取缺少或已过期的体验资料…</p>': '<p>Waiting to fetch missing or expired experience data…</p>',
+    '选择歌单颜色': 'Choose playlist color',
+    '歌单已保存。': 'Playlist saved.',
+    '解散此歌单？其中的音频仍会保留。': 'Dissolve this playlist? Its audio files will be kept.',
+    '快速另存为歌单音频…': 'Quick save playlist audio…',
+    '详细另存为歌单音频…': 'Save playlist audio with options…',
+    '还原歌单音频的元数据…': 'Restore metadata for playlist audio…',
+    '删除歌单音频…': 'Delete playlist audio…',
+})
+
+ENGLISH.update({
+    '复制与导出': 'Copy & export',
+    '启用高级复制': 'Enable advanced copy',
+    '高级复制音频': 'Advanced audio copy',
+    '重命名复制的音频': 'Rename copied audio',
+    '复制 {0} 个音频；名称与标签设置只用于副本。': 'Copy {0} audio files. Names and tags apply to the copies.',
+    '已复制 {0} 个文件': 'Copied {0} files',
+    '请先选择要复制的音频。': 'Select audio to copy first.',
+    '可在设置中的复制与导出重新显示此窗口。': 'Show this window again in Settings → Copy & export.',
+    '请选择复制缓存之外的导出目录。': 'Choose an export folder outside the clipboard cache.',
+    '音频没有封面时显示体验封面': 'Show experience artwork when audio has no cover',
+    '启用后，程序会在备份完成后自动写入所选元数据。需要体验资料的字段会在资料可用后补写。\n支持 MP3、Ogg Vorbis / Opus，仅修改新备份副本。':
+        'Write the selected tags automatically after backup. Fields that need experience data are filled when it becomes available.\nSupports MP3 and Ogg Vorbis / Opus backup copies.',
+})

@@ -16,6 +16,7 @@ from .comments import comment_plan
 from .customization import recover_customizations
 from .i18n import tr
 from .naming import naming_plan
+from .clipboard_cache import batch_name
 
 
 def copy_verified(source, target, expected='', cancelled=lambda: False):
@@ -67,7 +68,7 @@ def session_cover(store):
     return path.read_bytes() if path.is_file() and not path.is_symlink() and read_experience(store) else b''
 
 
-def export_bundle(store, records, destination, options, cancelled=lambda: False, progress=lambda _: None):
+def export_bundle(store, records, destination, options, cancelled=lambda: False, progress=lambda _: None, *, clipboard=False):
     root, source_folder = Path(destination).resolve(), store.folder.resolve()
     if root == source_folder or source_folder in root.parents:
         raise ValueError(tr('请选择备份会话目录之外的另存为位置。'))
@@ -114,9 +115,9 @@ def export_bundle(store, records, destination, options, cancelled=lambda: False,
         if options.get('json'):
             exported = SessionStore(staged)
             exported.records = exported_records
-            group_ids = {record.group_id for record in exported_records if record.group_id}
-            from .groups_ui import audio_groups
+            from .groups_ui import audio_groups, playlist_ids
             groups = audio_groups(store)
+            group_ids = {key for record in exported_records for key in playlist_ids(record, groups)}
             if group_ids:
                 exported.layout['audio_groups'] = {key: group for key, group in groups.items() if key in group_ids}
             # An exported copy is a separate session. Reusing the source ID would
@@ -142,12 +143,14 @@ def export_bundle(store, records, destination, options, cancelled=lambda: False,
                 warnings.append(tr('此会话没有可保留的文件夹图标。'))
         if cancelled():
             raise InterruptedError(tr('另存为已取消，原备份保持原样。'))
-        target, number = root / name, 2
+        target, number = root / (batch_name() if clipboard else name), 2
         while True:
             if target.exists():
-                target = root / f'{name}_{number:02d}'; number += 1
+                target = root / (batch_name() if clipboard else f'{name}_{number:02d}'); number += 1
                 continue
             try:
+                if clipboard:
+                    os.utime(staged, None)
                 staged.rename(target)
                 break
             except FileExistsError:
@@ -158,7 +161,8 @@ def export_bundle(store, records, destination, options, cancelled=lambda: False,
             repair_folder_icon(target)
         except OSError as exc:
             warnings.append(str(exc))
-    return dict(folder=str(target), count=len(exported_records), warnings=warnings)
+    return dict(folder=str(target), count=len(exported_records), warnings=warnings,
+                paths=[str(target / record.filename) for record in exported_records])
 
 
 def create_metadata_backup(store):

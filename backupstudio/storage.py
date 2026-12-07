@@ -3,6 +3,7 @@ from .i18n import tr
 
 from dataclasses import dataclass, asdict, fields, field
 from pathlib import Path
+from contextlib import contextmanager
 import datetime as dt
 import hashlib
 import json
@@ -86,6 +87,7 @@ class Record:
     comment_state: dict = field(default_factory=dict)
     metadata_restored_at: str = ''
     group_id: str = ''
+    playlist_ids: list[str] = field(default_factory=list)
     seen_count: int = 0
     last_seen_at: str = ''
 
@@ -103,6 +105,7 @@ class SessionStore:
         self._content_map = {}
         self._content_version = None
         self._content_verified = {}
+        self._backup_batch = None
 
     @property
     def path(self):
@@ -143,6 +146,7 @@ class SessionStore:
                     record = Record(**{k: v for k, v in item.items() if k in allowed})
                     if not isinstance(record.group_id, str):
                         record.group_id = ''
+                    record.playlist_ids = list(dict.fromkeys(key for key in record.playlist_ids if isinstance(key, str) and key)) if isinstance(record.playlist_ids, list) else []
                     if record.filename in seen:
                         raise ValueError(tr('索引中存在重复文件名'))
                     if not isinstance(record.size, int) or not isinstance(record.duration, (int, float)) or not isinstance(record.sample_rate, int):
@@ -164,8 +168,9 @@ class SessionStore:
                 error = exc
         raise ValueError(tr('无法读取 {0}：{1}。可使用「重建索引」恢复，原音频不会修改。', self.path, error))
 
-    def save(self):
-        self._content_version = None
+    def save(self, *, preserve_content_index=False):
+        if not preserve_content_index:
+            self._content_version = None
         # Keep one valid previous index, but never replace it with a corrupt main index.
         if self.path.exists():
             try:
@@ -178,14 +183,17 @@ class SessionStore:
                     "created_at": self.created_at, "note": self.note, "next_sequence": self.next_sequence, "layout": self.layout,
                     "files": [vars(record) for record in self.records]})
 
-    def content_record(self, digest, cancelled=lambda: False):
+    def content_candidates(self, digest):
         version = (id(self.records), len(self.records))
         if version != self._content_version:
             self._content_map = {}
             for r in self.records:
                 self._content_map.setdefault(r.source_sha256 or r.sha256, []).append(r)
             self._content_version = version
-        for record in self._content_map.get(digest, []):
+        return self._content_map.get(digest, ())
+
+    def content_record(self, digest, cancelled=lambda: False):
+        for record in self.content_candidates(digest):
             path = self.folder / record.filename
             if not record.sha256 or not path.is_file() or path.is_symlink():
                 continue
@@ -197,6 +205,60 @@ class SessionStore:
                 self._content_verified[record.id] = signature
             return record
         return None
+
+    @contextmanager
+    def batch_backups(self):
+        """Save the index once. Existing recovery journals protect each published file."""
+        journals, callbacks = [], []
+        self._backup_batch = journals, callbacks
+        count, sequence = len(self.records), self.next_sequence
+        try:
+            yield
+        finally:
+            self._backup_batch = None
+            if journals:
+                try:
+                    self.save(preserve_content_index=True)
+                except OSError:
+                    # Reload the durable view before the next recovery pass. The
+                    # file journals and pinned cache outbox remain until that pass.
+                    try:
+                        self.load()
+                    except (OSError, ValueError):
+                        del self.records[count:]
+                        self.next_sequence = sequence
+                        self._content_version = None
+                    raise
+                for journal in journals:
+                    try:
+                        journal.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+            for callback in callbacks:
+                try:
+                    callback()
+                except OSError:
+                    pass  # The durable outbox can finalize this on the next scan.
+
+    def after_backup_index(self, callback):
+        if self._backup_batch is None:
+            callback()
+        else:
+            self._backup_batch[1].append(callback)
+
+    def append_backup_record(self, record, target):
+        previous = (id(self.records), len(self.records))
+        self.records.append(record)
+        # Name, ID, and source digest are fixed at publication. Other mutations
+        # still invalidate the lookup through save() or replacement of the list.
+        if previous == self._content_version:
+            self._content_map.setdefault(record.source_sha256 or record.sha256, []).append(record)
+            self._content_version = id(self.records), len(self.records)
+        try:
+            stat = target.stat()
+            self._content_verified[record.id] = (stat.st_size, stat.st_mtime_ns, stat.st_ino, record.sha256)
+        except OSError:
+            pass
 
     def recover(self):
         from .deletion import recover_deletion
@@ -265,8 +327,8 @@ class SessionStore:
             hexdigest = digest.hexdigest()
             if expected_hash and hexdigest != expected_hash:
                 raise OSError(tr('缓存内容校验不一致，未提交正式备份'))
-            duplicate = next((r for r in self.records if r.original_name == original_name and (r.source_sha256 or r.sha256) == hexdigest
-                              and (self.folder / r.filename).is_file()), None)
+            duplicate = next((r for r in self.content_candidates(hexdigest)
+                              if r.original_name == original_name and (self.folder / r.filename).is_file()), None)
             if self.layout.get('mode') == 'experience':
                 duplicate = self.content_record(metadata.get('_source_sha256') or hexdigest, cancelled)
             if duplicate:
@@ -294,9 +356,12 @@ class SessionStore:
                     record.customized.append('filename')
             atomic_json(journal, {"temporary": temporary.name, "record": asdict(record)})
             os.replace(temporary, target)
-            self.records.append(record)
-            self.save()
-            journal.unlink()
+            self.append_backup_record(record, target)
+            if self._backup_batch is None:
+                self.save(preserve_content_index=True)
+                journal.unlink()
+            else:
+                self._backup_batch[0].append(journal)
             return record, True
         finally:
             # Once journaled, leave recoverable state on failure.

@@ -198,13 +198,18 @@ class LibraryTests(unittest.TestCase):
         self.log.write_text(join().splitlines()[0] + '\n', 'utf-8')
         self.add()
         store = self.backed()
+        saved = archive.entries[store.session_id]['data']
+        saved['name'] = 'Saved before the Universe ID was known'
+        (store.folder / 'experience.png').write_bytes(icon_bytes())
+        atomic_json(store.folder / 'experience.json', saved)
         job = archive.jobs()[0]
         self.assertTrue(job['resolve_only'])
         self.assertFalse(job['api_info'] or job['api_cover'])
         archive.apply_result(dict(job=job, resolved_universe='200'))
         data = read_experience(store)
         self.assertEqual(data['universe_id'], '200')
-        self.assertFalse(data.get('name') or data.get('fetched_at'))
+        self.assertEqual(data['name'], saved['name'])
+        self.assertFalse(data.get('fetched_at'))
         self.assertEqual(archive.jobs(), [])
 
     def test_api_switches_and_expiry_are_independent(self):

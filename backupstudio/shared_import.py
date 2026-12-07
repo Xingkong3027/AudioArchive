@@ -11,7 +11,7 @@ import tempfile
 
 from .i18n import tr
 from .experience import atomic_bytes, image_assets, read_experience, repair_folder_icon
-from .groups_ui import audio_groups, next_group_number
+from .groups_ui import audio_groups, next_group_number, playlist_ids
 from .metadata_restore import legacy_candidates, read_snapshot, write_tags
 from .shared import digest_ok, experience_key, sequence_by_first_seen
 from .ogg_recovery import vorbis_candidates
@@ -265,10 +265,10 @@ def import_catalogs(library, source_root, cache, cancelled, progress, temporary)
                     link.setdefault('alias', record.filename)
                 mapped[record.id] = digest
                 counts['imported' if new else 'merged'] += 1
-                if record.group_id in old_groups:
-                    playlist_key = hashlib.sha256(f'{store.session_id}:{record.group_id}'.encode()).hexdigest()
+                for group_id in playlist_ids(record, old_groups):
+                    playlist_key = hashlib.sha256(f'{store.session_id}:{group_id}'.encode()).hexdigest()
                     if playlist_key not in exp['playlists']:
-                        old = old_groups[record.group_id]
+                        old = old_groups[group_id]
                         number = old['number']
                         if any(p['number'] == number for p in exp['playlists'].values()):
                             number = next_group_number(exp['playlists'])

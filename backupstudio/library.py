@@ -157,12 +157,12 @@ class LibraryManager:
         data = data or read_experience(store)
         entry = archive.entries.get(store.session_id)
         if entry is None:
-            archive.entries[store.session_id] = dict(store=store, data=data, due=0, inflight=False)
+            archive.entries[store.session_id] = dict(store=store, data=data, inflight=False)
         else:
             # Old visit replies are rejected by a token change before any write.
             identity_keys = ('server_id', 'place_id', 'latest_visit_id')
             if any(entry['data'].get(key) != data.get(key) for key in identity_keys):
-                entry.update(inflight=False, token=uuid.uuid4().hex, due=0, failures=0)
+                entry.update(inflight=False, token=uuid.uuid4().hex)
             entry.update(store=store, data=data)
         archive.current_session_id = store.session_id
 
@@ -189,7 +189,8 @@ class LibraryManager:
                 data['visits'] = [dict(self.visit) if v['id'] == self.visit['id'] else v for v in data['visits']]
                 atomic_json(store.folder / 'visits.json', data)
         for store in self.dirty.values():
-            store.save(); self.summary(store)
+            store.save(preserve_content_index=True)
+            self.summary(store)
         self.dirty.clear()
         self.visit_dirty = False
 
@@ -244,7 +245,7 @@ class LibraryManager:
             return store, [], []
         checkpoint(target, self.settings, tr('归并体验库之前'), cancelled)
         from .deletion import merge_rules, block_reason
-        from .groups_ui import audio_groups, numbered_groups
+        from .groups_ui import audio_groups, numbered_groups, playlist_ids
         merge_rules(store, target)
         source_groups = audio_groups(store)
         if source_groups:
@@ -252,6 +253,7 @@ class LibraryManager:
             target.layout['audio_groups'] = numbered_groups(target_groups | {
                 key: group for key, group in source_groups.items() if key not in target_groups
             })
+        combined_groups = audio_groups(target)
         changes = []
         mapping = {}
         for record in list(store.records):
@@ -261,7 +263,8 @@ class LibraryManager:
             if not record.sha256 or file_hash(source, cancelled) != record.sha256:
                 raise ValueError(tr('备份已被外部修改，未归并体验库。'))
             existing = target.content_record(record.source_sha256 or record.sha256, cancelled)
-            if existing is None:
+            added = existing is None
+            if added:
                 meta = dict(title=record.original_title, extension=source.suffix, duration=record.duration,
                             sample_rate=record.sample_rate, format=record.format, codec=record.codec,
                             _policy=record.options, _experience=applied_info(target),
@@ -276,12 +279,12 @@ class LibraryManager:
                 imported.customized = list(record.customized)
                 imported.comment_state = dict(record.comment_state)
                 imported.metadata_restored_at = record.metadata_restored_at
-                imported.group_id = record.group_id if record.group_id in source_groups else ''
                 imported.seen_count, imported.last_seen_at = record.seen_count, record.last_seen_at
-                target.save()
                 existing = imported
-            elif not existing.group_id and record.group_id in source_groups:
-                existing.group_id = record.group_id
+            existing.playlist_ids = list(dict.fromkeys(playlist_ids(existing, combined_groups) + playlist_ids(record, source_groups)))
+            existing.group_id = next(iter(existing.playlist_ids), '')
+            if added:
+                target.save()
             from .metadata_restore import copy_snapshot
             copy_snapshot(store.folder, record, target.folder, existing)
             if record.manual_name and not existing.manual_name:
