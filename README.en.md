@@ -16,7 +16,7 @@ The monitor backs up files actually present in the configured source folder. It 
 ## Features
 
 - **Two archive layouts.** Keep separate sessions by date and time, or organize by experience with SHA-256 deduplication. The experience layout requires log detection.
-- **Playback and playlists.** Preview MP3, WAV, FLAC, and Ogg Vorbis, seek on the waveform, and use optional Windows media keys through SMTC. Select rows and press **1–9** or **0** to add them to a numbered playlist (0 means playlist 10). Tracks can belong to several playlists. Right-click the playlist selector to copy or export its tracks.
+- **Playback and playlists.** Preview MP3, WAV, FLAC, and Ogg Vorbis, seek on the waveform, and use optional Windows media keys through SMTC. Select rows and press **1–9** or **0** to add them to a numbered playlist (0 means playlist 10). Tracks can belong to several playlists. Use the three-dot menu in the backup audio panel to copy or export the current playlist.
 - **Archive editing.** Rename or export selected audio, manage experience blacklists, and optionally write or restore MP3 and Ogg metadata when recovery records are available. Files that cannot be decoded in the built-in player can still be backed up or opened with an external player.
 - **Experience details.** Place, Universe, and server IDs come from local detection and ID lookup as needed. Optional Roblox API requests fetch names, descriptions, and cover art. You can independently disable automatic updates or refresh saved details manually.
 

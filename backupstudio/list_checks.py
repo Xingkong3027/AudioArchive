@@ -6,7 +6,9 @@ from pathlib import Path
 def check_lists(window, app, wait, root):
     import numpy as np
     from PySide6.QtCore import Qt
+    from PySide6.QtGui import QImage
     from PySide6.QtTest import QTest
+    from shutil import copyfile
     from .widgets import PATH_ROLE
     from .storage import SessionStore
     from .config import Settings
@@ -81,6 +83,10 @@ def check_lists(window, app, wait, root):
     app.processEvents()
     assert bar.value() == bar.maximum(), "Bottom position did not follow appended rows"
     bar.setValue(bar.maximum() // 3 + 5)
+    visible = window.visible_audio_rows()
+    prefetched = window.visible_audio_rows(margin=8)
+    assert prefetched[:len(visible)] == visible and len(prefetched) > len(visible)
+    assert visible[0] != prefetched[-1]
     top = window.table.rowAt(0)
     anchor = window.proxy.index(top, 0).data(PATH_ROLE)
     offset = window.table.rowViewportPosition(top)
@@ -98,6 +104,30 @@ def check_lists(window, app, wait, root):
     app.processEvents()
     assert window.proxy.index(window.table.rowAt(0), 0).data(PATH_ROLE) == anchor
 
+    window.table.sortByColumn(0, Qt.SortOrder.AscendingOrder)
+    window.table.scrollToBottom()
+    fixture.folder.mkdir()
+    copyfile(original.folder / original.records[0].filename, fixture.folder / '0050.wav')
+    artwork = QImage(24, 24, QImage.Format.Format_RGB32)
+    artwork.fill(0xff3abe84)
+    assert artwork.save(str(fixture.folder / 'experience.png'))
+    append_until(51)
+    tail = window.backup_row(fixture.folder / '0050.wav')
+    tail_key = window.model.cover_key(tail)
+    await_bottom = window.table.verticalScrollBar()
+    assert await_bottom.value() == await_bottom.maximum()
+    wait(lambda: window.model.covers.get(tail_key) is not None)
+    tail_index = window.table.anchor_index(tail['path'])
+    assert tail_index.isValid() and window.table.visualRect(tail_index).intersects(window.table.viewport().rect())
+    notifications = []
+    def changed(first, last, roles):
+        notifications.append((first.row(), last.row(), roles))
+    window.model.dataChanged.connect(changed)
+    window.model.set_covers([(tail_key, artwork)])
+    window.model.dataChanged.disconnect(changed)
+    source_row = window.model.row_for_path(tail['path'])
+    assert notifications == [(source_row, source_row, [Qt.ItemDataRole.DecorationRole])]
+
     window.table.scrollToBottom()
     append_until(55)
     QTest.keyClick(window.table, Qt.Key.Key_Home, Qt.KeyboardModifier.ControlModifier)
@@ -114,4 +144,5 @@ def check_lists(window, app, wait, root):
     window.table.scrollToTop()
     app.processEvents()
     return ["list waveforms before playback", "View menu waveform toggle and persistence", "bounded parallel list preview decoding", "active list preview cancellation", "no scrollbar to tail follow",
-            "tail follow on append", "preserve reading anchor", "sorted insertion anchor", "user navigation overrides deferred follow"]
+            "tail follow on append", "preserve reading anchor", "sorted insertion anchor", "user navigation overrides deferred follow",
+            "offscreen preview margin and targeted cover refresh while following the tail"]

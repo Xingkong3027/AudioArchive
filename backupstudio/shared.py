@@ -2,7 +2,7 @@
 from collections import defaultdict
 from contextlib import contextmanager
 from dataclasses import asdict, replace
-from datetime import datetime
+from datetime import datetime, timedelta
 import json
 import os
 from pathlib import Path
@@ -488,45 +488,68 @@ class SharedLibrary:
             view.records.append(record)
         return view
 
-    def history_entries(self, days=0):
+    def history_entries(self, days=0, *, experience_limit=0):
         data = self.reload()
         experiences = data['experiences']
         latest = {}
         counts = defaultdict(int)
-        for visit in data['visits'].values():
+        visible_visits = []
+        cutoff = (datetime.now().replace(hour=0, minute=0, second=0, microsecond=0)
+                  - timedelta(days=max(0, days - 1))).timestamp()
+
+        def timestamp(value):
+            value = instant(value)
+            return value if value != float('inf') else float('-inf')
+
+        for visit_id, visit in data['visits'].items():
             key = visit['key']
+            if key not in experiences or not visit['audio']:
+                continue
             stamp = visit.get('ended_at') or visit['started_at']
-            if stamp and (key not in latest or instant(stamp) > instant(latest[key])):
+            if timestamp(stamp) > timestamp(latest.get(key)):
                 latest[key] = stamp
-            if visit['audio'] and not visit.get('imported'):
+            if not visit.get('imported'):
                 counts[key] += 1
-        info = {key: self.info(key, exp) for key, exp in experiences.items()}
-        covers = {key: str(self.experience_folder(key)) for key in experiences}
-        rows = [dict(folder=str(self.root), cover_folder='', day='', time='', name=tr('所有音频'),
+            when = visit['started_at']
+            if not days or timestamp(when) >= cutoff:
+                visible_visits.append((visit_id, visit))
+
+        keys = [key for key, exp in experiences.items() if exp['links']]
+        for key in keys:
+            if key not in latest:
+                stamps = (link.get('last') or link.get('first') or '' for link in experiences[key]['links'].values())
+                latest[key] = max(stamps, key=timestamp, default='')
+        keys.sort(key=lambda key: (timestamp(latest[key]), key), reverse=True)
+        if experience_limit:
+            keys = keys[:experience_limit]
+        needed = set(keys).union(visit['key'] for _, visit in visible_visits)
+        info = {key: self.info(key, experiences[key]) for key in needed}
+        covers = {key: str(self.experience_folder(key)) for key in needed}
+
+        def size_of(ids):
+            return sum(data['audio'][digest].get('size', 0) for digest in ids if digest in data['audio'])
+        rows = [dict(folder=str(self.root), cover_folder='', day='', time='', name=tr('所有音频'), size_bytes=size_of(data['audio']),
                      count=len(data['audio']), status=tr('共享库'), description='', kind='shared-all',
                      place_id='', universe_id='', server_id='', shared_scope=('', ''))]
 
-        def summary(key, when, count, visit_id='', identity=None, estimated=False):
+        def summary(key, when, ids, visit_id='', identity=None, estimated=False):
             details = info[key]
             folder = covers[key]
             scope = identity if identity is not None else details
             status = '获取失败' if details.get('error') else '备份日期' if estimated else '已识别' if details.get('name') else '未识别'
             return dict(folder=f'{folder}#{visit_id}' if visit_id else folder, cover_folder=folder,
-                        day=when[:10], time=when[11:19], count=count,
+                        day=when[:10], time=when[11:19], count=len(ids), size_bytes=size_of(ids),
                         name=details.get('name') or (tr('未识别体验') if key == 'Unknown' else key),
                         status=tr(status), fetch_error=str(details.get('error') or ''),
                         description=details.get('description', ''), kind='time' if visit_id else 'experience',
                         visits=counts[key], shared_scope=(key, visit_id),
                         **{k: scope.get(k, '') for k in ('place_id', 'universe_id', 'server_id')})
 
-        for key, exp in experiences.items():
-            if exp['links']:
-                rows.append(summary(key, latest.get(key, ''), len(exp['links'])))
-        cutoff = datetime.now().timestamp() - days * 86400 if days else 0
-        for vid, visit in data['visits'].items():
-            when, key = visit['started_at'], visit['key']
-            if visit['audio'] and key in info and (not days or instant(when) >= cutoff):
-                rows.append(summary(key, when, len(visit['audio']), vid, visit.get('identity', {}), visit.get('imported', False)))
+        for key in keys:
+            rows.append(summary(key, latest[key], experiences[key]['links']))
+        for visit_id, visit in visible_visits:
+            rows.append(summary(visit['key'], visit['started_at'], visit['audio'], visit_id,
+                                visit.get('identity', {}), visit.get('imported', False)))
         return rows
 
     def verify(self, view, cancelled):

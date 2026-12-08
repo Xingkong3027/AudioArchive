@@ -46,6 +46,17 @@ class MetadataPreviewTests(unittest.TestCase):
                 self.assertEqual(lease.path, self.original_blob)
         self.assertFalse((self.cache.blobs / (record.sha256 + '.audio')).exists())
 
+    def test_restart_reuses_matching_cache_without_staging_another_copy(self):
+        path = self.store.folder / self.record.filename
+        reopened = AudioCache(self.cache.folder)
+        with patch.object(reopened, 'acquire', side_effect=AssertionError('duplicate staging write')):
+            with reopened.acquire_audio(path, expected_hash=self.original_hash) as lease:
+                self.assertEqual(lease.path, self.original_blob)
+            path.write_bytes(b'external change')
+            with self.assertRaises(OSError):
+                reopened.acquire_audio(path, expected_hash=self.original_hash)
+        self.assertFalse(reopened.pins)
+
     def test_warm_source_envelope_survives_metadata_and_original_blob_eviction(self):
         original = waveform(self.original_blob, self.wave_cache, include_cover=False,
                             content_hash=self.original_hash, audio_hash=self.original_hash)

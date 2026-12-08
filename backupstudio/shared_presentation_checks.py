@@ -12,6 +12,7 @@ from PySide6.QtGui import QColor, QImage
 
 from .app import MainWindow
 from .config import Settings
+from .groups_ui import UNASSIGNED_PLAYLIST
 from .storage import atomic_json, file_hash
 from .widgets import GROUP_COLOR_ROLE
 
@@ -63,6 +64,7 @@ def check_shared_presentation(app, wait, root, report):
             'one': dict(number=1, name='One', color='#ebb450', members=[digests[2]]),
             'two': dict(number=2, name='Two', color='#b593fc', members=[digests[2]]),
         })
+        data['playlists']['global-one'] = dict(number=3, name='Global', color='#449958', members=[digests[1]])
 
     try:
         window.show()
@@ -142,17 +144,35 @@ def check_shared_presentation(app, wait, root, report):
             play.assert_called_once_with(playing['path'])
         window.current_path = None
 
+        window.shared_playlist.setCurrentIndex(window.shared_playlist.findData(UNASSIGNED_PLAYLIST))
+        assert displayed_ids() == [digests[1]], 'A global playlist must not change the unassigned experience scope'
+        assert [record.id for record in window.shared_playlist_records(UNASSIGNED_PLAYLIST)] == displayed_ids()
+        window.history_more_button.menu().aboutToShow.emit()
+        assert window.playlist_batch_menu.isEnabled() and window.playlist_copy.isEnabled()
+        assert not window.playlist_edit.isVisible() and not window.playlist_dissolve.isVisible()
+        with patch.object(window, 'shared_transfer') as transfer, patch.object(window, 'shared_delete') as remove:
+            window.playlist_copy.trigger()
+            window.playlist_export.trigger()
+            window.playlist_delete.trigger()
+            assert [call.args for call in transfer.call_args_list] == [(True, True), (True, False)]
+            assert all(call.kwargs == {'playlist': UNASSIGNED_PLAYLIST} for call in transfer.call_args_list)
+            remove.assert_called_once_with(globally=False, playlist=UNASSIGNED_PLAYLIST)
+
         window.display_store(library.view())
         wait(lambda: not window.cover_task and
              all(window.model.cover_key(row) in window.model.covers for row in window.model.rows))
         no_art = displayed_ids().index(digests[1])
         placeholder = window.proxy.index(no_art, 0).data(Qt.ItemDataRole.DecorationRole)
         assert placeholder.cacheKey() == window.model.placeholder.cacheKey()
+        window.shared_playlist.setCurrentIndex(window.shared_playlist.findData(UNASSIGNED_PLAYLIST))
+        assert set(displayed_ids()) == {digests[2], digests[3]}
+        assert {record.id for record in window.shared_playlist_records(UNASSIGNED_PLAYLIST)} == set(displayed_ids())
         return ['shared order by first-seen timestamps before filename aliases', 'hash substring search',
                 'embedded artwork priority and restored placeholder', 'playlist row and chooser colors',
                 'membership edits preserve current playlist filter and color priority',
                 'shared playback label contains display name and physical hash',
-                'global playback crosses playlists and group playback stays within filter']
+                'global playback crosses playlists and group playback stays within filter',
+                'unassigned shared audio follows the current library scope and backup-menu actions']
     finally:
         window.close()
         wait(lambda: not window.isVisible())

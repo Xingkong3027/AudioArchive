@@ -101,6 +101,7 @@ class Settings:
     auto_scroll: bool = True
     register_smtc: bool = True
     history_days: int = 7
+    history_experiences: int = 30
     residual_enabled: bool = True
     residual_auto: bool = False
     hide_sidecars: bool = False
@@ -163,6 +164,8 @@ class Settings:
         defaults.experience_cache_hours = max(1, min(720, defaults.experience_cache_hours))
         if defaults.history_days not in (0, 7, 15, 30):
             defaults.history_days = 7
+        if defaults.history_experiences not in (0, 15, 30, 50, 100):
+            defaults.history_experiences = 30
         if defaults.filename_mode not in FILENAME_MODES:
             defaults.filename_mode = 'game_number_title'
         defaults.archive_copy_options = archive_transfer_options(defaults.archive_copy_options, defaults.filename_mode, clipboard=True)

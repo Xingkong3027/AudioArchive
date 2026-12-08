@@ -1,11 +1,13 @@
 from __future__ import annotations
 from .i18n import tr
+from .groups_ui import UNASSIGNED_PLAYLIST
 import math
+import os
 import re
 import time
 import datetime as dt
 from collections import OrderedDict
-from PySide6.QtCore import Qt, Signal, QRectF, QSize, QByteArray, QBuffer, QIODevice, QAbstractTableModel, QModelIndex, QSortFilterProxyModel, QTimer, QEvent
+from PySide6.QtCore import Qt, Signal, QLine, QRectF, QSize, QByteArray, QBuffer, QIODevice, QAbstractTableModel, QModelIndex, QSortFilterProxyModel, QTimer, QEvent
 from PySide6.QtGui import QColor, QPainter, QPen, QIcon, QPixmap, QImageReader, QPalette, QBrush
 from PySide6.QtWidgets import QWidget, QFrame, QVBoxLayout, QLabel, QTableView, QAbstractItemView, QStyledItemDelegate, QStyleOptionViewItem, QStyle, QHeaderView
 
@@ -58,16 +60,27 @@ class FileTable(QTableView):
             if added and at_end and self.follow_enabled:
                 self.scrollToBottom()
             else:
-                matches = self.model().match(self.model().index(0, 0), PATH_ROLE, anchor, 1,
-                                             Qt.MatchFlag.MatchExactly) if anchor else []
-                if matches:
-                    self.scrollTo(matches[0], QAbstractItemView.ScrollHint.PositionAtTop)
+                index = self.anchor_index(anchor)
+                if index.isValid():
+                    self.scrollTo(index, QAbstractItemView.ScrollHint.PositionAtTop)
                     self.verticalScrollBar().setValue(self.verticalScrollBar().value() - offset)
                 else:
                     self.verticalScrollBar().setValue(value)
         restore()
         # Qt can update the viewport size after empty-state labels/panels change.
         QTimer.singleShot(0, self, restore)
+
+    def anchor_index(self, path):
+        if not path:
+            return QModelIndex()
+        model = self.model()
+        proxy = hasattr(model, 'sourceModel')
+        source = model.sourceModel() if proxy else model
+        if hasattr(source, 'row_for_path'):
+            index = source.index(source.row_for_path(path), 0)
+            return model.mapFromSource(index) if proxy else index
+        indices = model.match(model.index(0, 0), PATH_ROLE, path, 1, Qt.MatchFlag.MatchExactly)
+        return indices[0] if indices else QModelIndex()
 
 
 class SourceTable(FileTable):
@@ -103,6 +116,41 @@ class RowWaveDelegate(QStyledItemDelegate):
     def __init__(self, table, enabled=True):
         super().__init__(table)
         self.table, self.enabled = table, enabled
+        self.wave_tiles = OrderedDict()
+        self.wave_tile_bytes = 0
+
+    def waveform_tile(self, peaks, width, height, ratio):
+        key = id(peaks), width, height, ratio
+        cached = self.wave_tiles.get(key)
+        if cached:
+            self.wave_tiles.move_to_end(key)
+            return cached[1]
+        tile = QPixmap(math.ceil(width * ratio), math.ceil(height * ratio))
+        tile.setDevicePixelRatio(ratio)
+        tile.fill(Qt.GlobalColor.transparent)
+        count = min(len(peaks), max(1, width // 3))
+        maximum = max(max(peaks), .01)
+        middle = (height - 1) // 2
+        lines = []
+        for i in range(count):
+            amplitude = peaks[i * len(peaks) // count] / maximum * height * .4
+            x = int((i + .5) * width / count)
+            lines.append(QLine(x, int(middle - amplitude), x, int(middle + amplitude)))
+        painter = QPainter(tile)
+        color = QColor('#70dec0')
+        color.setAlpha(48)
+        painter.setPen(QPen(color, 2))
+        painter.drawLines(lines)
+        painter.end()
+        size = tile.width() * tile.height() * 4
+        if size <= 16 * 1024 * 1024:
+            while self.wave_tile_bytes + size > 16 * 1024 * 1024:
+                _, (_, _, previous_size) = self.wave_tiles.popitem(last=False)
+                self.wave_tile_bytes -= previous_size
+            # Retain peaks so a recycled object ID cannot reuse an unrelated waveform.
+            self.wave_tiles[key] = peaks, tile, size
+            self.wave_tile_bytes += size
+        return tile
 
     def paint(self, painter, option, index):
         peaks = index.data(WAVE_ROLE) if self.enabled else None
@@ -150,22 +198,15 @@ class RowWaveDelegate(QStyledItemDelegate):
                 painter.drawLine(x - 4, y - 2, x, y + 2)
                 painter.drawLine(x, y + 2, x + 4, y - 2)
             opt.rect.adjust(18, 0, 0, 0)
-        if peaks is None:
-            peaks = ()
-        left = -self.table.horizontalScrollBar().value()
-        width = max(self.table.viewport().width(), self.table.horizontalHeader().length())
-        count = min(len(peaks), max(1, width // 3))
-        first = max(0, int((opt.rect.left() - left) * count / width))
-        last = min(count, int((opt.rect.right() - left) * count / width) + 2)
-        color = QColor("#70dec0")
-        color.setAlpha(48 if selected else 38)
-        painter.setPen(QPen(color, 2))
-        maximum = max(max(peaks, default=0), .01)
         middle = opt.rect.center().y()
-        for i in range(first, last):
-            height = peaks[min(len(peaks) - 1, i * len(peaks) // count)] / maximum * opt.rect.height() * .40
-            x = int(left + (i + .5) * width / count)
-            painter.drawLine(x, int(middle - height), x, int(middle + height))
+        if peaks:
+            left = -self.table.horizontalScrollBar().value()
+            width = max(self.table.viewport().width(), self.table.horizontalHeader().length(), 1)
+            tile = self.waveform_tile(peaks, width, opt.rect.height(), self.table.devicePixelRatioF())
+            opacity = painter.opacity()
+            painter.setOpacity(opacity * (1 if selected else 38 / 48))
+            painter.drawPixmap(left, opt.rect.top(), tile)
+            painter.setOpacity(opacity)
         if colors:
             for offset, color in enumerate(colors[:4]):
                 painter.fillRect(opt.rect.right() - 6 - offset * 5, middle - 6, 3, 12, QColor(color))
@@ -201,9 +242,12 @@ def duration_text(seconds):
 
 
 def size_text(value):
-    if value >= 1024 ** 2:
-        return f"{value / 1024 ** 2:.1f} MB"
-    return f"{value / 1024:.1f} KB" if value >= 1024 else f"{value} B"
+    if value < 1024:
+        return f'{value} B'
+    for unit in ('KB', 'MB', 'GB', 'TB', 'PB'):
+        value /= 1024
+        if value < 1024 or unit == 'PB':
+            return f'{value:.1f} {unit}'
 
 
 def decode_cover(data, pixels=84):
@@ -236,6 +280,7 @@ class FileModel(QAbstractTableModel):
         self.source = source
         self.cover_limit = self.wave_limit = 384
         self._row_by_key = {}
+        self._row_by_path = {}
         self.covers = OrderedDict()
         self.waveforms = OrderedDict()
         pixmap = QPixmap(56, 56)
@@ -336,25 +381,67 @@ class FileModel(QAbstractTableModel):
                 row.get("experience_cover", ""), row.get("experience_cover_revision", 0))
 
     def set_covers(self, results):
+        changed = set()
         for key, image in results:
+            row = self._row_by_key.get(key)
+            if row is None:
+                continue
             self.covers[key] = QIcon(QPixmap.fromImage(image)) if not image.isNull() else None
             self.covers.move_to_end(key)
+            changed.add(row)
         while len(self.covers) > self.cover_limit:
-            self.covers.popitem(last=False)
-        if self.rows:
-            self.dataChanged.emit(self.index(0, 0), self.index(len(self.rows) - 1, 0), [Qt.ItemDataRole.DecorationRole])
+            key, _ = self.covers.popitem(last=False)
+            if key in self._row_by_key:
+                changed.add(self._row_by_key[key])
+        self.notify_preview_rows(changed, 0, Qt.ItemDataRole.DecorationRole)
+        return changed
 
     def set_waveform(self, key, peaks):
-        self.waveforms[key] = peaks
-        self.waveforms.move_to_end(key)
+        self.set_waveforms({key: peaks})
+
+    def set_waveforms(self, results):
+        changed = set()
+        for key, peaks in results.items():
+            if key not in self._row_by_key:
+                continue
+            self.waveforms[key] = peaks
+            self.waveforms.move_to_end(key)
+            changed.add(self._row_by_key[key])
         while len(self.waveforms) > self.wave_limit:
-            self.waveforms.popitem(last=False)
-        row = self._row_by_key.get(key)
-        if row is not None:
-            self.dataChanged.emit(self.index(row, 0), self.index(row, len(self.columns) - 1), [WAVE_ROLE])
+            key, _ = self.waveforms.popitem(last=False)
+            if key in self._row_by_key:
+                changed.add(self._row_by_key[key])
+        self.notify_preview_rows(changed, len(self.columns) - 1, WAVE_ROLE)
+
+    def notify_preview_rows(self, changed, column, role):
+        start = end = None
+        for row in sorted(changed):
+            if end is not None and row != end + 1:
+                self.dataChanged.emit(self.index(start, 0), self.index(end, column), [role])
+                start = None
+            if start is None:
+                start = row
+            end = row
+        if end is not None:
+            self.dataChanged.emit(self.index(start, 0), self.index(end, column), [role])
+
+    def row_for_path(self, path):
+        return self._row_by_path.get(os.path.normcase(str(path)), -1)
+
+    def update_row_metadata(self, index, values):
+        row = self.rows[index]
+        before = self.cover_key(row)
+        row.update(values)
+        after = self.cover_key(row)
+        if before != after:
+            self._row_by_key.pop(before, None)
+            self._row_by_key[after] = index
 
     def update_rows(self, rows):
+        if self.rows == rows:
+            return
         self._row_by_key = {self.cover_key(r): i for i, r in enumerate(rows)}
+        self._row_by_path = {os.path.normcase(r['path']): i for i, r in enumerate(rows) if r['path']}
         old_rows = self.rows
         previous = {r.get('stable_id', r['path']): r for r in self.rows}
         for row in rows:
@@ -401,6 +488,7 @@ class FileModel(QAbstractTableModel):
             offset = len(self.rows)
             self.rows.extend(rows)
             self._row_by_key.update((self.cover_key(r), offset + i) for i, r in enumerate(rows))
+            self._row_by_path.update((os.path.normcase(r['path']), offset + i) for i, r in enumerate(rows) if r['path'])
             self.endInsertRows()
 
 
@@ -421,8 +509,8 @@ class FileFilter(QSortFilterProxyModel):
         if 'group_order' in row and row['group_id'] in self.collapsed and not self.query:
             return False
         playlists = row.get('playlists', ())
-        if self.playlist == '@unassigned':
-            return not playlists and self.matches_audio(row)
+        if self.playlist == UNASSIGNED_PLAYLIST:
+            return not any(pid is not None for pid, _, _ in playlists) and self.matches_audio(row)
         if self.playlist and not any(p[0] == self.playlist for p in playlists):
             return False
         return self.matches_audio(row)
@@ -505,12 +593,20 @@ class Waveform(QWidget):
         self.peaks = []
         self.duration = self.position = 0
         self.awaiting_seek = None
+        self.dragging = False
         self.message = message
         self.update()
 
     def set_data(self, peaks, duration):
-        self.peaks, self.duration = peaks, duration
+        self.peaks = peaks
+        if not self.duration:
+            self.duration = duration
         self.update()
+
+    def set_duration(self, duration):
+        if duration != self.duration:
+            self.duration = duration
+            self.update()
 
     def set_position(self, position):
         if self.dragging:
@@ -564,22 +660,23 @@ class Waveform(QWidget):
         progress = self.position / self.duration if self.duration else 0
         x_play = 8 + progress * (self.width() - 16)
         p.fillRect(QRectF(0, 0, x_play, self.height()), QColor("#172d30"))
-        if not len(self.peaks):
+        if len(self.peaks):
+            count = min(len(self.peaks), max(1, self.width() // 2))
+            maximum = max(max(self.peaks), 0.01)
+            mid = self.height() / 2
+            for i in range(count):
+                left, right = int(i * len(self.peaks) / count), max(int((i + 1) * len(self.peaks) / count), 1)
+                value = max(self.peaks[left:right]) / maximum
+                x = 8 + i / max(1, count - 1) * (self.width() - 16)
+                p.setPen(QPen(QColor("#72dcc0" if x <= x_play else "#536a83"), 1.5))
+                height = max(1, value * (mid - 9))
+                p.drawLine(int(x), int(mid - height), int(x), int(mid + height))
+        else:
             p.setPen(QColor("#8b9bb0"))
             p.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter, self.message)
-            return
-        count = min(len(self.peaks), max(1, self.width() // 2))
-        maximum = max(max(self.peaks), 0.01)
-        mid = self.height() / 2
-        for i in range(count):
-            left, right = int(i * len(self.peaks) / count), max(int((i + 1) * len(self.peaks) / count), 1)
-            value = max(self.peaks[left:right]) / maximum
-            x = 8 + i / max(1, count - 1) * (self.width() - 16)
-            p.setPen(QPen(QColor("#72dcc0" if x <= x_play else "#536a83"), 1.5))
-            height = max(1, value * (mid - 9))
-            p.drawLine(int(x), int(mid - height), int(x), int(mid + height))
-        p.setPen(QPen(QColor("#d9fff1"), 2))
-        p.drawLine(int(x_play), 5, int(x_play), self.height() - 5)
+        if self.duration:
+            p.setPen(QPen(QColor("#d9fff1"), 2))
+            p.drawLine(int(x_play), 5, int(x_play), self.height() - 5)
         if self.dragging:
             p.setPen(QColor("#ffffff"))
             p.drawText(12, 18, duration_text(self.position))

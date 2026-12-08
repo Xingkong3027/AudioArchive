@@ -118,15 +118,15 @@ class AudioCache:
             return lock
 
     def acquire_audio(self, source, cancelled=lambda: False, expected_hash="", audio_hash=""):
-        """Reuse the preserved source stream only after authenticating its backup.
+        """Reuse an existing snapshot after authenticating the archived file.
 
-        Added tags/artwork are for display/export. A validated source snapshot has
-        identical audio and avoids repeatedly parsing large embedded pictures.
+        Prefer the preserved source bytes when the backup contains modified tags.
+        A matching snapshot needs no second staging write, even after restarting.
         """
         source = Path(source)
-        if not expected_hash or not audio_hash or audio_hash == expected_hash:
+        if not expected_hash or source.parent == self.blobs:
             return self.acquire(source, cancelled, expected_hash)
-        original = None
+        audio_hash = audio_hash or expected_hash
         try:
             original = self.pin(self.blobs / (audio_hash + '.audio'), cancelled)
         except InterruptedError:

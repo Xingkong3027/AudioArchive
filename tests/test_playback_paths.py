@@ -18,4 +18,4 @@ class PlaybackPathTests(unittest.TestCase):
                 time.sleep(.005)
             self.fail("Playback transition timed out")
         with tempfile.TemporaryDirectory() as folder:
-            self.assertEqual(len(check_playback_paths(app, wait, Path(folder))), 7)
+            self.assertEqual(len(check_playback_paths(app, wait, Path(folder))), 8)

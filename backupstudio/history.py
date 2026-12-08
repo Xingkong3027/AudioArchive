@@ -6,12 +6,15 @@ import json
 import time
 import threading
 from collections import OrderedDict
-from PySide6.QtCore import Qt, Signal, QSortFilterProxyModel, QUrl, QThread, QTimer, QSize
-from PySide6.QtGui import QStandardItemModel, QStandardItem, QPixmap, QColor, QDesktopServices, QIcon
+from PySide6.QtCore import Qt, Signal, QSortFilterProxyModel, QUrl, QThread, QTimer, QSize, QRectF
+from PySide6.QtGui import QStandardItemModel, QStandardItem, QPixmap, QColor, QDesktopServices, QIcon, QPainter
 from PySide6.QtWidgets import (QDialog, QVBoxLayout, QHBoxLayout, QLineEdit, QPushButton,
-    QLabel, QListWidget, QListWidgetItem, QTableView, QHeaderView, QAbstractItemView, QSplitter, QWidget, QTextBrowser, QSizePolicy)
+    QLabel, QListWidget, QListWidgetItem, QTableView, QHeaderView, QAbstractItemView, QSplitter, QWidget, QTextBrowser, QSizePolicy, QMenu, QStyle)
 from .catalog import list_sessions, session_files
+from .widgets import size_text
 
+
+LOAD_ALL_ROLE = Qt.ItemDataRole.UserRole + 2
 
 def history_entries(root, cancelled=lambda: False):
     entries = []
@@ -80,9 +83,13 @@ class SessionFilter(QSortFilterProxyModel):
         super().__init__(parent)
         self.query = self.day = ""
         self.kind = "time"
+        self.show_load_all = False
 
     def filterAcceptsRow(self, row, parent):
-        data = self.sourceModel().index(row, 0).data(Qt.ItemDataRole.UserRole)
+        index = self.sourceModel().index(row, 0, parent)
+        if index.data(LOAD_ALL_ROLE):
+            return self.show_load_all
+        data = index.data(Qt.ItemDataRole.UserRole)
         if not data:
             return False
         if data.get('kind') == 'shared-all':
@@ -90,9 +97,17 @@ class SessionFilter(QSortFilterProxyModel):
         return (data.get('kind', 'time') == self.kind and (not self.day or self.day == data['day'])
                 and self.query in ' '.join(str(value) for value in data.values()).casefold())
 
-    def apply(self, query, day):
+    def lessThan(self, left, right):
+        footer_left = bool(left.siblingAtColumn(0).data(LOAD_ALL_ROLE))
+        footer_right = bool(right.siblingAtColumn(0).data(LOAD_ALL_ROLE))
+        if footer_left != footer_right:
+            return footer_left if self.sortOrder() == Qt.SortOrder.DescendingOrder else footer_right
+        return super().lessThan(left, right)
+
+    def apply(self, query, day, show_load_all):
         self.beginFilterChange()
         self.query, self.day = query.casefold().strip(), day
+        self.show_load_all = show_load_all
         self.endFilterChange()
 
 
@@ -108,22 +123,44 @@ class SharedSessionFilter(SessionFilter):
         return super().lessThan(left, right)
 
 
+class StorageBar(QWidget):
+    def __init__(self):
+        super().__init__()
+        self.values = (0, 0, 0)
+        self.setFixedHeight(9)
+        self.setAccessibleName(tr('备份盘存储占用'))
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.fillRect(self.rect(), QColor('#495468'))
+        total = sum(self.values)
+        if total:
+            left = 0.0
+            for value, color in zip(self.values, ('#e8b456', '#4a88d1', '#495468')):
+                width = value * self.width() / total
+                painter.fillRect(QRectF(left, 0, width, self.height()), QColor(color))
+                left += width
+
+
 class HistoryDialog(QDialog):
     session_filter = SessionFilter
     chosen = Signal(object)
     refresh_requested = Signal()
     all_requested = Signal()
     stop_requested = Signal()
+    library_changed = Signal(str)
+    delete_requested = Signal(object)
 
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setWindowTitle(tr('历史会话 · Audio Archive'))
-        self.resize(960, 600)
+        self.resize(1080, 650)
         self.setMinimumSize(700, 460)
         self.loading = False
         self.entries = []
-        self.all_days = False
         self.days = 7
+        self.experience_limit = 30
+        self.full_history = set()
         self.cover_task = None
         self.cover_cache = OrderedDict()
         self.cover_timer = QTimer(self)
@@ -142,6 +179,11 @@ class HistoryDialog(QDialog):
         outer.addWidget(hint)
         top = QHBoxLayout()
         from PySide6.QtWidgets import QComboBox
+        self.library = QComboBox()
+        self.library.addItem(tr('独立库'), 'archive')
+        self.library.addItem(tr('共享库'), 'shared')
+        self.library.currentIndexChanged.connect(lambda: self.library_changed.emit(self.library.currentData()))
+        top.addWidget(self.library)
         self.kind = QComboBox(); self.kind.addItem(tr('按时间'), 'time'); self.kind.addItem(tr('按体验'), 'experience')
         self.kind.currentIndexChanged.connect(self.change_kind); top.addWidget(self.kind)
         self.search = QLineEdit()
@@ -171,9 +213,21 @@ class HistoryDialog(QDialog):
         self.dates.currentItemChanged.connect(self.apply_filter)
         splitter.addWidget(self.dates)
         self.model = QStandardItemModel(self)
-        self.model.setHorizontalHeaderLabels([tr('日期 / 时间'), tr('体验'), tr('音频'), tr('状态')])
+        self.model.setHorizontalHeaderLabels([tr('日期 / 时间'), tr('体验'), tr('音频'), tr('大小'), tr('状态')])
+        self.load_all_item = QStandardItem(tr('加载全部会话'))
+        self.load_all_item.setData(True, LOAD_ALL_ROLE)
+        self.load_all_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.load_all_item.setForeground(QColor('#73d9bc'))
+        self.load_all_item.setEditable(False)
+        font = self.load_all_item.font()
+        font.setUnderline(True)
+        self.load_all_item.setFont(font)
+        self.model.appendRow([self.load_all_item] + [QStandardItem() for _ in range(self.model.columnCount() - 1)])
         self.proxy = self.session_filter(self)
         self.proxy.setSourceModel(self.model)
+        self.proxy.setSortRole(Qt.ItemDataRole.UserRole + 1)
+        self.placeholder = (parent.model.placeholder if parent and hasattr(parent, "model") else
+                            self.style().standardIcon(QStyle.StandardPixmap.SP_MediaPlay))
         self.table = QTableView()
         self.table.setModel(self.proxy)
         self.table.setSortingEnabled(True)
@@ -190,9 +244,16 @@ class HistoryDialog(QDialog):
         self.table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
         self.table.setColumnWidth(0, 144)
         self.table.setColumnWidth(2, 52)
-        self.table.setColumnWidth(3, 78)
+        self.table.setColumnWidth(3, 86)
+        self.table.setColumnWidth(4, 78)
+        self.table.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.table.customContextMenuRequested.connect(self.context_menu)
         self.table.selectionModel().selectionChanged.connect(self.preview)
-        self.table.doubleClicked.connect(lambda _: self.open_selected())
+        self.table.clicked.connect(self.activate_load_all)
+        self.table.activated.connect(self.activate_load_all)
+        self.table.doubleClicked.connect(
+            lambda index: self.open_selected() if index.siblingAtColumn(0).data(Qt.ItemDataRole.UserRole) else None)
+        self.proxy.layoutChanged.connect(self.span_load_all)
         splitter.addWidget(self.table)
         self.preview_panel = QWidget()
         preview_layout = QVBoxLayout(self.preview_panel)
@@ -206,12 +267,18 @@ class HistoryDialog(QDialog):
         self.details.setMinimumWidth(0)
         preview_layout.addWidget(self.details, 1)
         splitter.addWidget(self.preview_panel)
-        splitter.setSizes([145, 550, 235])
+        splitter.setSizes([145, 650, 235])
         splitter.setChildrenCollapsible(False)
         outer.addWidget(splitter, 1)
         self.status = QLabel(tr('正在读取会话…'))
         self.status.setObjectName("muted")
         outer.addWidget(self.status)
+        self.storage_bar = StorageBar()
+        outer.addWidget(self.storage_bar)
+        self.storage_label = QLabel(tr('正在统计备份存储占用…'))
+        self.storage_label.setObjectName("muted")
+        self.storage_label.setWordWrap(True)
+        outer.addWidget(self.storage_label)
         self.path_label = QLabel()
         self.path_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         self.path_label.setWordWrap(True)
@@ -295,21 +362,124 @@ class HistoryDialog(QDialog):
     def resizeEvent(self, event):
         super().resizeEvent(event)
         self.preview_panel.setVisible(self.width() >= 900)
-        self.table.setColumnHidden(3, self.width() < 800)
+        self.table.setColumnHidden(4, self.width() < 800)
         self.cover_timer.start()
 
     def set_loading(self, value):
         self.loading = value
         self.refresh.setEnabled(not value)
         self.stop.setVisible(value)
-        self.load_all.setEnabled(not self.all_days)
+        self.apply_filter()
         if value:
             self.status.setText(tr('正在后台读取会话，现有列表仍可浏览…'))
-        else:
-            self.apply_filter()
 
     def entry_count(self):
-        return len(self.entries)
+        return sum(row.get('kind', 'time') == self.proxy.kind for row in self.entries)
+
+    def matching_entry_count(self):
+        return self.proxy.rowCount() - int(self.proxy.show_load_all)
+
+    def limit_for(self, kind):
+        if kind in self.full_history:
+            return 0
+        return self.experience_limit if kind == 'experience' else self.days
+
+    @property
+    def all_days(self):
+        return not self.limit_for(self.kind.currentData())
+
+    @all_days.setter
+    def all_days(self, enabled):
+        kind = self.kind.currentData()
+        if enabled:
+            self.full_history.add(kind)
+        else:
+            self.full_history.discard(kind)
+
+    def set_limits(self, days, experiences):
+        if days != self.days:
+            self.days = days
+            self.full_history.discard('time')
+        if experiences != self.experience_limit:
+            self.experience_limit = experiences
+            self.full_history.discard('experience')
+        self.apply_filter()
+
+    def span_load_all(self, *_):
+        self.table.clearSpans()
+        index = self.proxy.mapFromSource(self.load_all_item.index())
+        if index.isValid():
+            self.table.setSpan(index.row(), 0, 1, self.proxy.columnCount())
+
+    def activate_load_all(self, index):
+        if self.proxy.show_load_all and index.siblingAtColumn(0).data(LOAD_ALL_ROLE):
+            self.all_requested.emit()
+
+    def set_library(self, value):
+        previous = self.library.blockSignals(True)
+        self.library.setCurrentIndex(self.library.findData(value))
+        self.library.blockSignals(previous)
+
+    def set_storage(self, data):
+        self.storage_bar.values = data or (0, 0, 0)
+        self.storage_bar.update()
+        if not data:
+            self.storage_label.setText(tr('无法统计备份存储占用。'))
+            return
+        total = max(sum(data), 1)
+        parts = [tr('{0}（{1}%）', size_text(value), f'{value * 100 / total:.1f}') for value in data]
+        self.storage_label.setText(tr('存储占用 · 本程序备份 {0} · 其他文件 {1} · 可用 {2}', *parts))
+
+    def context_menu(self, point):
+        index = self.table.indexAt(point)
+        if not index.isValid() or index.siblingAtColumn(0).data(LOAD_ALL_ROLE):
+            return
+        self.table.selectRow(index.row())
+        selected = self.selected()
+        if not selected or selected.get('kind') == 'shared-all':
+            return
+        menu = QMenu(self)
+        label = '删除体验备份…' if 'shared_scope' in selected else '删除整个会话…'
+        menu.addAction(tr(label), lambda: self.delete_requested.emit(dict(selected)))
+        menu.exec(self.table.viewport().mapToGlobal(point))
+
+    def refresh_dates(self, day=''):
+        counts = {}
+        for entry in self.entries:
+            if entry.get('kind', 'time') == self.proxy.kind and entry['day']:
+                counts[entry['day']] = counts.get(entry['day'], 0) + 1
+        self.dates.blockSignals(True)
+        self.dates.clear()
+        self.dates.addItem(tr('全部日期 · {0}', self.entry_count()))
+        self.dates.item(0).setData(Qt.ItemDataRole.UserRole, '')
+        selected = 0
+        for date in sorted(counts, reverse=True):
+            item = QListWidgetItem(tr('{0}\n{1} 个会话', date, counts[date]))
+            item.setData(Qt.ItemDataRole.UserRole, date)
+            self.dates.addItem(item)
+            if date == day:
+                selected = self.dates.count() - 1
+        self.dates.setCurrentRow(selected)
+        self.dates.blockSignals(False)
+
+    def row_items(self, row, data):
+        size, count = data.get('size_bytes'), data.get('count')
+        values = [data['day'] + '\n' + data['time'].replace('-', ':', 2), data['name'],
+                  count if count is not None else -1, size if size is not None else -1, data['status']]
+        labels = [str(v) for v in values]
+        labels[2] = '…' if count is None else str(count)
+        labels[3] = '…' if size is None else size_text(size)
+        if row == self.load_all_item.row():
+            items = [QStandardItem() for _ in values]
+            items[1].setIcon(self.placeholder)
+            self.model.insertRow(row, items)
+        for column, value in enumerate(values):
+            item = self.model.item(row, column)
+            item.setData(value, Qt.ItemDataRole.UserRole + 1)
+            item.setText(labels[column])
+            item.setToolTip(data.get('fetch_error') or data['folder'] if column == 4 else data['folder'])
+        self.model.item(row, 0).setData(data, Qt.ItemDataRole.UserRole)
+        self.model.item(row, 4).setForeground(QColor('#73d9bc' if data['status'] == tr('已识别') else '#93a5be'))
 
     def set_entries(self, entries, error=""):
         selected = self.selected()
@@ -319,35 +489,18 @@ class HistoryDialog(QDialog):
         entries = list({data['folder']: data for data in entries}.values())
         self.entries = entries
         self.row_paths = {data['folder']: row for row, data in enumerate(entries)}
-        self.model.removeRows(0, self.model.rowCount())
-        counts = {}
-        for data in entries:
-            if data['day'] and ('shared_scope' not in data or data['kind'] == self.proxy.kind):
-                counts[data['day']] = counts.get(data['day'], 0) + 1
-            items = [QStandardItem(text) for text in (data["day"] + "\n" + data["time"].replace("-", ":", 2), data["name"], str(data["count"]) if data['count'] is not None else '…', data["status"])]
-            items[0].setData(data, Qt.ItemDataRole.UserRole)
-            for item in items:
-                item.setToolTip(data["folder"])
-            if data["status"] == tr('已识别'):
-                items[3].setForeground(QColor("#73d9bc"))
-            self.model.appendRow(items)
-        self.dates.blockSignals(True)
-        self.dates.clear()
-        self.dates.addItem(tr('全部日期 · {0}', self.entry_count()))
-        self.dates.item(0).setData(Qt.ItemDataRole.UserRole, "")
-        chosen = 0
-        for date in sorted(counts, reverse=True):
-            item = QListWidgetItem(tr('{0}\n{1} 个会话', date, counts[date]))
-            item.setData(Qt.ItemDataRole.UserRole, date)
-            self.dates.addItem(item)
-            if date == day:
-                chosen = self.dates.count() - 1
-        self.dates.setCurrentRow(chosen)
-        self.dates.blockSignals(False)
+        self.model.removeRows(0, self.load_all_item.row())
+        self.proxy.setDynamicSortFilter(False)
+        try:
+            for row, data in enumerate(entries):
+                self.row_items(row, data)
+        finally:
+            self.proxy.setDynamicSortFilter(True)
+        self.refresh_dates(day)
         self.apply_filter()
         for row in range(self.proxy.rowCount()):
             candidate = self.proxy.index(row, 0).data(Qt.ItemDataRole.UserRole)
-            if candidate["folder"] == wanted or (wanted_id and candidate.get("session_id") == wanted_id):
+            if candidate and (candidate["folder"] == wanted or (wanted_id and candidate.get("session_id") == wanted_id)):
                 self.table.selectRow(row)
                 break
         if error:
@@ -365,40 +518,16 @@ class HistoryDialog(QDialog):
                 row = self.row_paths.get(data['folder'])
                 if row is not None and self.entries[row].get('status') != data.get('status'):
                     self.cover_cache.pop(data['folder'], None)
-                texts = (data['day'] + '\n' + data['time'].replace('-', ':', 2), data['name'],
-                         str(data['count']) if data['count'] is not None else '…', data['status'])
                 if row is None:
                     row = len(self.entries)
                     self.row_paths[data['folder']] = row
                     self.entries.append(data)
-                    self.model.appendRow([QStandardItem(text) for text in texts])
                     new_days = True
                 else:
                     self.entries[row] = data
-                    for col, text in enumerate(texts):
-                        self.model.item(row, col).setText(text)
-                self.model.item(row, 0).setData(data, Qt.ItemDataRole.UserRole)
-                self.model.item(row, 3).setForeground(QColor('#73d9bc' if data['status'] == tr('已识别') else '#93a5be'))
-                for col in range(4):
-                    self.model.item(row, col).setToolTip(data['folder'])
+                self.row_items(row, data)
             if new_days:
-                day = self.proxy.day
-                counts = {}
-                for entry in self.entries:
-                    counts[entry['day']] = counts.get(entry['day'], 0) + 1
-                self.dates.blockSignals(True)
-                self.dates.clear()
-                item = QListWidgetItem(tr('全部日期 · {0}', len(self.entries)))
-                item.setData(Qt.ItemDataRole.UserRole, '')
-                self.dates.addItem(item)
-                self.dates.setCurrentRow(0)
-                for date in sorted(counts, reverse=True):
-                    item = QListWidgetItem(tr('{0}\n{1} 个会话', date, counts[date]))
-                    item.setData(Qt.ItemDataRole.UserRole, date)
-                    self.dates.addItem(item)
-                    if date == day:
-                        self.dates.setCurrentItem(item)
-                self.dates.blockSignals(False)
+                self.refresh_dates(self.proxy.day)
         finally:
             self.proxy.setDynamicSortFilter(True)
             self.table.setUpdatesEnabled(True)
@@ -406,20 +535,26 @@ class HistoryDialog(QDialog):
 
     def change_kind(self):
         self.proxy.kind = self.kind.currentData()
-        self.dates.setCurrentRow(0)
+        self.refresh_dates()
         self.model.setHorizontalHeaderLabels([tr('最近活动') if self.proxy.kind == 'experience' else tr('日期 / 时间'),
-                                             tr('体验'), tr('音频'), tr('状态')])
+                                             tr('体验'), tr('音频'), tr('大小'), tr('状态')])
         self.apply_filter()
 
     def apply_filter(self, *_):
         item = self.dates.currentItem()
-        self.proxy.apply(self.search.text(), item.data(Qt.ItemDataRole.UserRole) if item else "")
-        self.status.setText(tr('{0} 个匹配会话 / 共 {1} 个', self.proxy.rowCount(), self.entry_count()))
-        scope = tr('全部日期') if self.all_days else tr('最近 {0} 天', self.days)
+        day = item.data(Qt.ItemDataRole.UserRole) if item else ""
+        self.load_all.setEnabled(not self.all_days)
+        self.proxy.apply(self.search.text(), day, bool(item and not day and not self.all_days))
+        self.span_load_all()
+        count = self.matching_entry_count()
+        self.status.setText(tr('{0} 个匹配会话 / 共 {1} 个', count, self.entry_count()))
+        limit = self.limit_for(self.proxy.kind)
+        scope = (tr('全部会话') if not limit else tr('最近 {0} 个体验', limit)
+                 if self.proxy.kind == 'experience' else tr('最近 {0} 天', limit))
         self.status.setText(scope + ' · ' + self.status.text() + (tr(' · 加载中…') if self.loading else ''))
-        if not self.proxy.rowCount() and not self.all_days:
+        if not count and not self.all_days:
             self.status.setText(self.status.text() + tr(' · 可点击加载全部查找更早的会话'))
-        if self.proxy.rowCount() and not self.selected():
+        if count and not self.selected():
             self.table.selectRow(0)
         self.preview()
         self.cover_timer.start()
@@ -451,7 +586,7 @@ class HistoryDialog(QDialog):
         if not pixmap.isNull():
             self.cover.setPixmap(pixmap.scaled(100, 100, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation))
         else:
-            self.cover.setText(tr('暂无体验封面'))
+            self.cover.setPixmap(self.placeholder.pixmap(88, 88))
         description = data['description']
         if data.get('fetch_error'):
             reason = tr('获取失败：{0}', data['fetch_error'])

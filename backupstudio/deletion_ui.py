@@ -57,13 +57,13 @@ class BlacklistDialog(QDialog):
 
 
 class DeleteActions:
-    def delete_selected(self, *, group_id=None):
+    def delete_selected(self, *, group_id=None, all_files=False):
         if self.is_shared_view():
             return self.shared_delete(globally=not bool(self.view_store.key))
         if (not self.view_store or self.browse_task or self.metadata_job or self.export_task or self.export_pending
                 or getattr(self, 'library_busy', False)):
             self.notify_error(tr('请等待当前文件处理任务结束。')); return
-        selected = self.transfer_records(False, group_id=group_id)
+        selected = self.transfer_records(all_files, group_id=group_id)
         if not selected:
             return
         sid, folder = self.view_store.session_id, self.view_store.folder

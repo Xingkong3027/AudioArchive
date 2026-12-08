@@ -3,10 +3,10 @@ from pathlib import Path
 import sys
 from unittest.mock import patch
 
-from PySide6.QtCore import QItemSelectionModel, QPoint, Qt
+from PySide6.QtCore import QItemSelectionModel, Qt
 from PySide6.QtGui import QColor, QImage
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QDialog, QMenu
+from PySide6.QtWidgets import QDialog
 
 from .app import MainWindow
 from .catalog import metadata
@@ -91,13 +91,15 @@ def check_version213(app, wait, root, report):
 
         window.play_mode.setCurrentIndex(window.play_mode.findData('group_list'))
         window.current_path = paths[1]
-        class TestGroupMenu(QMenu):
-            def exec(self, *_):
-                action = next(a for a in self.actions() if a.text() == '复制歌单内文件')
-                assert action.isEnabled()
-                action.trigger()
-        with patch('backupstudio.groups_ui.QMenu', TestGroupMenu):
-            window.group_context_menu({'group_id': first}, QPoint())
+        assert window.history_more_button.isVisible()
+        menu = window.history_more_button.menu()
+        menu.aboutToShow.emit()
+        visible = {action.text() for action in menu.actions() if action.isVisible()}
+        assert {'批量处理', '复制所有音频', '编辑歌单', '解散歌单'} <= visible
+        with patch.object(window, 'export_detailed') as detailed:
+            window.playlist_export.trigger()
+            detailed.assert_called_once_with(False, group_id=first)
+        window.playlist_copy.trigger()
         assert set(window.copied_paths) == set(paths[:2])
         assert {Path(url.toLocalFile()) for url in app.clipboard().mimeData().urls()} == set(map(Path, paths[:2]))
         with patch.object(window, 'play_path') as play:
@@ -174,5 +176,5 @@ def check_version213(app, wait, root, report):
         'playlist manual wrap, sequential stop and global repeat',
         'playing artwork falls back to session cover and packaged WinRT can open its thumbnail stream',
         'ungrouped items use the normal background and player focus accepts group hotkeys',
-        'playlist menu copies every member, ignore unassigned tracks, and configurable color priority',
+        'backup audio menu handles the current playlist and preserves playlist color priority',
     ]

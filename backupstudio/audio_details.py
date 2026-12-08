@@ -204,7 +204,7 @@ class AudioDetailsActions:
     def show_audio_information(self, path, *, source=False):
         view = None if source else self.view_store
         record = next((r for r in view.records if view.folder / r.filename == Path(path)), None) if view else None
-        library = self.engine.shared
+        library = self.shared_catalogue() if self.is_shared_view() else None
 
         def work(cancelled):
             resolved = Path(path) if source else self.resolve_transfer_path(path)

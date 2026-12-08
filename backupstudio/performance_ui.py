@@ -1,4 +1,6 @@
 """Background memory warming and preview loading policies."""
+from itertools import chain
+import time
 from PySide6.QtCore import QTimer
 
 
@@ -8,12 +10,36 @@ def memory_key(row):
 
 class PerformanceActions:
     def preview_audio_rows(self, kind):
-        visible = self.visible_audio_rows()
+        visible = self.visible_audio_rows(margin=8)
         mode = self.settings.waveform_loading if kind == 'wave' else self.settings.cover_loading
         if mode != 'all':
             return visible
-        keys = {self.model.cover_key(r) for r in visible}
-        return visible + [r for r in self.model.rows if r["path"] and self.model.cover_key(r) not in keys]
+        return chain(visible, self.model.rows)
+
+    def pending_previews(self, kind, cache, limit, active=None, active_key=None):
+        rows = self.preview_audio_rows(kind)
+        if active:
+            rows = chain((active,), rows)
+        now = time.monotonic()
+        pending, delayed, seen = {}, [], set()
+        for row in rows:
+            if not row['path']:
+                continue
+            key = self.model.cover_key(row)
+            if key in seen:
+                continue
+            seen.add(key)
+            if key in cache:
+                cache.move_to_end(key)
+                if key != active_key or key == self.current_art_key:
+                    continue
+            if self.preview_retry.get((kind, key), 0) > now:
+                delayed.append(key)
+            else:
+                pending[key] = dict(row)
+                if len(pending) == limit:
+                    break
+        return pending, delayed
 
     def sync_performance_scope(self):
         keys = {memory_key(r) for r in self.model.rows if r["path"]}

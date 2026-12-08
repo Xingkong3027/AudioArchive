@@ -2,7 +2,7 @@
 from pathlib import Path
 import shutil
 import time
-from .audio import AudioPlayer, audio_info, waveform
+from .audio import AudioPlayer, PlaybackFrames, audio_info, waveform
 
 
 def check_playback_paths(app, wait, root):
@@ -60,18 +60,17 @@ def check_playback_paths(app, wait, root):
         player.load(extensionless)
         wait(lambda: player.path == str(extensionless) and player.state == "playing" and player.position > .05)
         assert not failures, "A previous selection's delayed error leaked into the new selection"
+        finished = []
+        player.ended.connect(lambda: finished.append(True))
+        player.load(extensionless, position=1.05, loop=True)
+        wait(lambda: player.path == str(extensionless) and player.state == "playing" and player.position > 1.0)
+        wait(lambda: player.state == "playing" and .02 < player.position < .5)
+        assert not finished
         # Decoder exceptions from the device callback must reach the worker instead of escaping CFFI.
         player.unload()
         wait(lambda: player.path is None)
         from unittest.mock import patch
-        def failing_stream(*args, **kwargs):
-            def frames():
-                yield b""
-                raise ValueError("simulated mid-stream decode failure")
-            stream = frames()
-            next(stream)
-            return stream
-        with patch("miniaudio.stream_file", side_effect=failing_stream):
+        with patch.object(PlaybackFrames, 'read', side_effect=ValueError('simulated mid-stream decode failure')):
             player.load(path)
             wait(lambda: player.state == "error" and bool(failures))
         assert "simulated mid-stream" in failures[-1]
@@ -80,4 +79,5 @@ def check_playback_paths(app, wait, root):
         assert not player._thread or not player._thread.is_alive()
         player.deleteLater()
     return ["Unicode and emoji Vorbis metadata", "first-click OGG playback and duration", "Unicode waveform and extensionless audio",
-            "pause/resume and seek after Unicode load", "failed-load retry revalidates duration", "stale playback error discarded", "callback decode failure handled"]
+            "pause/resume and seek after Unicode load", "failed-load retry revalidates duration", "stale playback error discarded",
+            "single-track repeat keeps the device playing past EOF", "callback decode failure handled"]

@@ -1,5 +1,38 @@
 # 2.13.2 · 2026-12-01
 
+## 2.15.3 (2026-12-08)
+
+- Place the centered Load all sessions action within the scrollable history list, after the last session.
+
+## 2.15.2 (2026-12-08)
+
+- Load the preview waveform independently of playback status updates, and display the list waveform immediately when available.
+
+## 2.15.1 (2026-12-08)
+
+- Open Settings on Backup and initialize Copy & Export when selected.
+- Configure date and experience history ranges independently for both libraries, and load all sessions from the bottom of the history list.
+- Scale file and storage sizes automatically from bytes through larger units.
+- Keep the full-height playhead before waveforms load and prioritize preview startup over background previews.
+
+## 2.15.0 · 2026-12-08
+
+- 单曲循环从解码层连续回绕。试听先启动，波形在后台生成，时长可用后可立即跳转。
+- 历史会话支持切换独立库与共享库。日期分别统计，新增默认封面占位、会话大小和备份盘使用概览。
+- 历史会话可永久删除。共享库删除分为封面和体验歌单、独有音频、全部关联音频三种范围。
+- 共享库新增诊断与索引修复。设置的复制和导出面板按需创建。
+- 按体验归档和共享库隐藏手动新建会话入口。
+
+## 2.14.9 · 2026-12-08
+
+- 备份列表复用波形图层，按实际变化的行刷新封面和波形。滚动时提前加载上下相邻行，后台完整加载继续可用。
+- 单击试听时通过索引联动定位源文件，保留重复源文件的匹配规则。无变化的扫描跳过备份列表重绘。
+
+## 2.14.8 · 2026-12-07
+
+- 将当前歌单的批量处理、复制所有音频、编辑和解散操作放到备份音频右上角的三个点菜单。
+- 共享音频库新增「未分类」。在体验内查看该体验没有分类的音频，在所有音频页查看未加入全局歌单的音频。
+
 ## 2.14.7 · 2026-12-07
 
 - 三种备份模式都可独立控制首次获取和自动更新。只要对应的 API 已开启，缺少的体验信息与封面会自动获取。

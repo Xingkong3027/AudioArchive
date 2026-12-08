@@ -911,6 +911,66 @@ ENGLISH.update({
 ENGLISH['黑名单'] = 'Blacklisted'
 
 ENGLISH.update({
+    '独立库': 'Separate archives', '共享库': 'Shared library',
+    '正在统计备份存储占用…': 'Measuring backup storage…',
+    '无法统计备份存储占用。': 'Could not measure backup storage.',
+    '备份盘存储占用': 'Backup drive usage',
+    '存储占用 · 本程序备份 {0} · 其他文件 {1} · 可用 {2}':
+        'Drive usage · Audio Archive {0} · Other files {1} · Free {2}',
+    '删除会话': 'Delete session', '删除整个会话…': 'Delete entire session…',
+    '删除体验备份': 'Delete experience backups', '删除体验备份…': 'Delete experience backups…',
+    '仅删除体验封面与体验歌单': 'Remove experience cover and playlists only',
+    '删除这个体验的封面、文件夹图标和体验歌单。音频、进入记录和全局歌单均保留。':
+        'Remove this experience’s artwork, folder icon, and playlists. Audio, visits, and global playlists are kept.',
+    '删除体验独有音频': 'Delete audio exclusive to this experience',
+    '永久删除只属于这个体验的音频。其他体验也收录过的音频及其关联保留。':
+        'Permanently delete tracks found only in this experience. Shared tracks and their associations are kept.',
+    '删除体验所有音频': 'Delete all audio linked to this experience',
+    '永久删除这个体验收录的所有音频文件。其他体验和全局歌单也会失去这些共用音频。':
+        'Permanently delete every track linked here. Other experiences and global playlists lose the same shared tracks.',
+    '继续': 'Continue',
+    '确认对「{0}」的整个体验执行此操作？\n\n{1}\n\n此操作无法撤销。':
+        'Apply this to the entire experience “{0}”?\n\n{1}\n\nThis cannot be undone.',
+    '永久删除整个会话？其中的音频、索引和还原点都会删除。\n\n{0}':
+        'Permanently delete the entire session, including audio, its index, and restore points?\n\n{0}',
+    '确认永久删除': 'Confirm permanent deletion',
+    '删除会影响正在备份的会话。请先暂停备份。': 'Deletion affects an active backup session. Pause backup first.',
+    '此会话仍有待恢复的备份。请先恢复后再删除。': 'This session has pending backups. Recover them before deleting it.',
+    '已处理会话：{0}': 'Processed session: {0}',
+    '正在删除会话…': 'Deleting session…',
+    '会话目录的位置不安全，已取消删除。': 'Deletion was canceled because the session path is unsafe.',
+    '找不到已选会话，请刷新历史列表。': 'The selected session was not found. Refresh the history list.',
+    '会话已变更，请刷新后重试。': 'The session changed. Refresh and try again.',
+    '会话已从列表移出，部分文件仍在 {0}。删除失败：{1}': 'The session was removed from history. Some files remain at {0}. Error: {1}',
+    '索引已更新，无法清理文件 {0}：{1}': 'The index was updated, but {0} could not be removed: {1}',
+    '诊断和修复共享音频库': 'Diagnose and repair the shared library',
+    '正在检查共享库…': 'Checking the shared library…',
+    '共享库诊断报告': 'Shared library diagnostic report',
+    '尝试修复': 'Try repair',
+    '已恢复 {0} 个音频索引项。': 'Recovered {0} audio index entries.',
+    '没有发现共享库索引与音频文件不一致。': 'The shared library index matches the audio files.',
+    '将备份现有索引，收录通过哈希验证的未索引文件，并清理无效引用。音频文件会保留。':
+        'Back up the current index, add hash-verified unindexed files, and clean invalid references. Audio files are kept.',
+    '无法读懂共享库索引：{0}': 'Could not read the shared library index: {0}',
+    '缺少索引中的音频：{0}': 'Indexed audio is missing: {0}',
+    '音频校验失败：{0}': 'Audio hash verification failed: {0}',
+    '无效的音频索引项 {0}：{1}': 'Invalid indexed audio {0}: {1}',
+    '上次删除未清理的音频：{0}': 'Audio left behind by a previous deletion: {0}',
+    '未完成的临时文件：{0}': 'Incomplete temporary file: {0}',
+    '可恢复到索引的音频：{0}': 'Audio can be restored to the index: {0}',
+    '未收录或哈希不匹配的文件：{0}': 'Unindexed or mismatched file: {0}',
+    '索引引用不一致：{0} → {1}': 'Inconsistent index reference: {0} → {1}',
+})
+
+ENGLISH.update({
+    '备份音频操作': 'Backup audio actions',
+    '批量处理': 'Batch actions',
+    '复制所有音频': 'Copy all audio',
+    '快速另存为…': 'Quick save as…',
+    '详细另存为…': 'Save as with options…',
+    '还原音频元数据…': 'Restore audio metadata…',
+    '删除音频…': 'Delete audio…',
+    '选择歌单后，可用右上角三个点批量处理或管理歌单。': 'Use the three-dot menu to manage or process the selected playlist.',
     '最多重试次数': 'Maximum retries',
     '重试次数重置': 'Reset retry count',
     '不重置（直到手动）': 'Only on manual refresh',
@@ -955,4 +1015,12 @@ ENGLISH.update({
     '音频没有封面时显示体验封面': 'Show experience artwork when audio has no cover',
     '启用后，程序会在备份完成后自动写入所选元数据。需要体验资料的字段会在资料可用后补写。\n支持 MP3、Ogg Vorbis / Opus，仅修改新备份副本。':
         'Write the selected tags automatically after backup. Fields that need experience data are filled when it becomes available.\nSupports MP3 and Ogg Vorbis / Opus backup copies.',
+})
+
+ENGLISH.update({
+    '历史加载范围（按时间）': 'History range by date',
+    '历史加载范围（按体验）': 'History range by experience',
+    '最近 {0} 个体验': 'Last {0} experiences',
+    '加载全部会话': 'Load all sessions',
+    '全部会话': 'All sessions',
 })

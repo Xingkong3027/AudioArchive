@@ -6,7 +6,7 @@ import uuid
 from PySide6.QtGui import QColor
 from PySide6.QtCore import QEvent, Qt
 from PySide6.QtWidgets import (
-    QColorDialog, QDialog, QDialogButtonBox, QFormLayout, QLineEdit, QMenu,
+    QColorDialog, QDialog, QDialogButtonBox, QFormLayout, QLineEdit,
     QMessageBox, QPushButton, QSpinBox,
 )
 
@@ -265,25 +265,69 @@ class GroupActions:
         if self.group_edit_busy():
             return
         if self.settings.advanced_copy:
-            return self.archive_transfer(group_id=group_id, clipboard=True)
-        records = self.transfer_records(False, group_id=group_id)
+            return self.archive_transfer(group_id is None, group_id=group_id, clipboard=True)
+        records = self.transfer_records(group_id is None, group_id=group_id)
         if records:
             self.copy_archive_files(self.view_store.folder / record.filename for record in records)
 
-    def group_context_menu(self, row, point):
-        key = row['group_id']
-        menu = QMenu(self)
-        if key:
-            menu.addAction(tr('编辑歌单'), lambda: self.edit_group(key)).setEnabled(not self.group_edit_busy())
-            menu.addAction(tr('解散歌单'), lambda: self.dissolve_group(key)).setEnabled(not self.group_edit_busy())
-        menu.addSeparator()
-        available = not self.group_edit_busy() and bool(self.transfer_records(False, group_id=key))
-        for label, operation in (
-            ('复制歌单内文件', self.copy_group),
-            ('快速另存为歌单音频…', self.export_files),
-            ('详细另存为歌单音频…', self.export_detailed),
-            ('还原歌单音频的元数据…', self.restore_metadata),
-            ('删除歌单音频…', self.delete_selected),
-        ):
-            menu.addAction(tr(label), lambda _checked=False, action=operation: action(group_id=key)).setEnabled(available)
-        menu.exec(self.shared_playlist.mapToGlobal(point))
+    def archive_playlist_id(self):
+        key = self.shared_playlist.currentData()
+        return '' if key == UNASSIGNED_PLAYLIST else key or None
+
+    def refresh_playlist_menu(self):
+        key = self.shared_playlist.currentData() or ''
+        shared = self.is_shared_view()
+        groups = self.view_store.playlists if shared else audio_groups(self.view_store)
+        real_playlist = key in groups
+        available = False
+        if self.view_store and not self.group_edit_busy():
+            if shared:
+                available = bool(self.shared_playlist_records(key))
+            elif not key:
+                available = bool(self.view_store.records)
+            else:
+                available = any((key in playlist_ids(record, groups) if real_playlist else not playlist_ids(record, groups))
+                                for record in self.view_store.records)
+        self.playlist_edit.setVisible(real_playlist)
+        self.playlist_dissolve.setVisible(real_playlist)
+        self.playlist_batch_menu.setEnabled(available)
+        self.playlist_copy.setEnabled(available)
+        self.playlist_quick_export.setVisible(not shared)
+        self.playlist_restore.setVisible(not shared)
+        self.playlist_export.setText(tr('导出共享库音频' if shared else '详细另存为…'))
+        self.playlist_delete.setText(tr('从此体验移除' if shared and self.view_store.key else
+                                        '从共享库删除' if shared else '删除音频…'))
+
+    def copy_current_playlist(self):
+        if self.is_shared_view():
+            return self.shared_transfer(True, True, playlist=self.shared_playlist.currentData())
+        self.copy_group(group_id=self.archive_playlist_id())
+
+    def quick_export_playlist(self):
+        key = self.archive_playlist_id()
+        self.export_files(key is None, group_id=key)
+
+    def export_playlist(self):
+        if self.is_shared_view():
+            return self.shared_transfer(True, False, playlist=self.shared_playlist.currentData())
+        key = self.archive_playlist_id()
+        self.export_detailed(key is None, group_id=key)
+
+    def restore_playlist(self):
+        self.restore_metadata(True, group_id=self.archive_playlist_id())
+
+    def delete_playlist_audio(self):
+        if self.is_shared_view():
+            return self.shared_delete(globally=not bool(self.view_store.key), playlist=self.shared_playlist.currentData() or '')
+        key = self.archive_playlist_id()
+        self.delete_selected(group_id=key, all_files=key is None)
+
+    def edit_current_playlist(self):
+        key = self.shared_playlist.currentData()
+        if key and key != UNASSIGNED_PLAYLIST:
+            (self.edit_shared_playlist if self.is_shared_view() else self.edit_group)(key)
+
+    def dissolve_current_playlist(self):
+        key = self.shared_playlist.currentData()
+        if key and key != UNASSIGNED_PLAYLIST:
+            (self.dissolve_shared_playlist if self.is_shared_view() else self.dissolve_group)(key)

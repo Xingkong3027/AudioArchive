@@ -171,6 +171,71 @@ def _prune_waves(cache):
                 pass
 
 
+class PlaybackFrames:
+    """Stereo PCM reader with an in-place rewind at the end of a loop."""
+    def __init__(self, path, pcm, rate):
+        self.pcm = pcm
+        self.position = 0
+        self.decoder = None
+        if pcm is None:
+            import miniaudio as ma
+            self.ma = ma
+            self.buffer = ma.ffi.new('int16_t[]', 16384 * 2)
+            self.capacity = 16384
+            self.read_count = ma.ffi.new('ma_uint64 *')
+            decoder = ma.ffi.new('ma_decoder *')
+            config = ma.lib.ma_decoder_config_init(ma.SampleFormat.SIGNED16.value, 2, rate)
+            if os.name == 'nt':
+                result = ma.lib.ma_decoder_init_file_w(ma.ffi.new('wchar_t[]', str(path)), ma.ffi.addressof(config), decoder)
+            else:
+                result = ma.lib.ma_decoder_init_file(os.fsencode(path), ma.ffi.addressof(config), decoder)
+            if result != ma.lib.MA_SUCCESS:
+                raise ma.DecodeError('failed to init decoder', result)
+            self.decoder = decoder
+
+    def seek(self, frame):
+        if self.decoder is not None:
+            result = self.ma.lib.ma_decoder_seek_to_pcm_frame(self.decoder, frame)
+            if result != self.ma.lib.MA_SUCCESS:
+                raise self.ma.DecodeError('failed to seek to frame', result)
+        self.position = frame
+
+    def read(self, frames):
+        if self.pcm is not None:
+            start = self.position * 4
+            data = self.pcm.data[start:start + frames * 4]
+        else:
+            ma = self.ma
+            if frames > self.capacity:
+                self.buffer = ma.ffi.new('int16_t[]', frames * 2)
+                self.capacity = frames
+            self.read_count[0] = 0
+            result = ma.lib.ma_decoder_read_pcm_frames(self.decoder, self.buffer, frames, self.read_count)
+            if result not in (ma.lib.MA_SUCCESS, ma.lib.MA_AT_END):
+                raise ma.DecodeError('failed to read PCM frames', result)
+            data = bytes(ma.ffi.buffer(self.buffer, self.read_count[0] * 4))
+        self.position += len(data) // 4
+        return data
+
+    def fill(self, frames, loop):
+        data = self.read(frames)
+        if not loop or len(data) == frames * 4:
+            return data
+        out = bytearray(data)
+        while len(out) < frames * 4:
+            self.seek(0)
+            head = self.read(frames - len(out) // 4)
+            if not head:
+                break
+            out.extend(head)
+        return out
+
+    def close(self):
+        if self.decoder is not None:
+            self.ma.lib.ma_decoder_uninit(self.decoder)
+            self.decoder = None
+
+
 class AudioPlayer(QObject):
     changed = Signal(str, float, float)
     failed = Signal(str)
@@ -199,9 +264,13 @@ class AudioPlayer(QObject):
             self._thread.start()
         self.commands.put((name, value))
 
-    def load(self, path, lease=None, pcm=None):
+    def load(self, path, lease=None, pcm=None, *, duration=0, position=0, loop=False):
         self._selection_token += 1
-        self.command("load", (str(path), self._selection_token, lease, pcm))
+        self.command("load", (str(path), self._selection_token, lease, pcm, duration, position, loop))
+
+    def set_loop(self, enabled):
+        if self._thread is not None:
+            self.command('loop', bool(enabled))
 
     def toggle(self):
         self.command("toggle")
@@ -244,11 +313,12 @@ class AudioPlayer(QObject):
         selection_token = 0
         playback_lease = None
         pcm = None
+        looping = False
 
         def release_stream():
             nonlocal stream, generator, epoch
             epoch += 1
-            if device:
+            if device and generator is not None:
                 device.stop()
             if generator:
                 generator.close()
@@ -259,35 +329,32 @@ class AudioPlayer(QObject):
 
         def start_at(position):
             nonlocal device, stream, generator
-            release_stream()
             if device is None:
                 device = self._device_factory() if self._device_factory else miniaudio.PlaybackDevice(
-                    nchannels=2, sample_rate=rate, buffersize_msec=80, app_name="Audio Archive")
+                    nchannels=2, sample_rate=rate, buffersize_msec=50, app_name="Audio Archive")
             self.position = min(max(0, position), self.duration)
-            if pcm:
-                stream = pcm.stream(int(self.position * rate)); next(stream)
-            else:
-                stream = miniaudio.stream_file(self.path, nchannels=2, sample_rate=rate,
-                                              seek_frame=int(self.position * rate))
+            stream = PlaybackFrames(self.path, pcm, rate)
+            if self.position:
+                stream.seek(int(self.position * rate))
             token = epoch
             def callback():
                 needed = yield b""
                 while token == epoch:
                     try:
-                        frames = stream.send(needed)
-                    except StopIteration:
-                        self.commands.put(("ended", token))
-                        return
+                        frames = stream.fill(needed, looping)
                     except Exception as exc:
                         self.commands.put(("decode_error", (token, str(exc))))
                         return
-                    count = len(frames) // 2
+                    if not frames:
+                        self.commands.put(("ended", token))
+                        return
                     # Apply gain to our PCM stream; this works across miniaudio versions
                     # and never changes the system-wide output volume.
-                    data = (np.frombuffer(frames, dtype=np.int16).astype(np.float32) * self.volume).astype(np.int16).tobytes()
+                    data = frames if self.volume == 1 else (np.frombuffer(frames, dtype=np.int16).astype(np.float32) * self.volume).astype(np.int16).tobytes()
+                    position = stream.position / rate
                     needed = yield data
                     if token == epoch:
-                        self.position = min(self.duration, self.position + count / rate)
+                        self.position = min(self.duration, position)
             generator = callback()
             next(generator)
             self.state = "playing"
@@ -304,15 +371,19 @@ class AudioPlayer(QObject):
                         device.close()
                     return
                 if action == "load":
+                    if value[1] != self._selection_token:
+                        if value[2]:
+                            value[2].release()
+                        continue
                     release_stream()
                     if playback_lease:
                         playback_lease.release()
                     self.state = "loading"
-                    self.path, selection_token, playback_lease, pcm = value
+                    self.path, selection_token, playback_lease, pcm, duration, position, looping = value
                     self.position = 0
                     self.duration = 0
-                    self.duration = pcm.duration if pcm else audio_info(self.path).duration
-                    start_at(0)
+                    self.duration = pcm.duration if pcm else duration or audio_info(self.path).duration
+                    start_at(position if position < self.duration else 0)
                 elif action in ("toggle", "pause", "resume") and self.path:
                     if self.state == "playing" and action != "resume":
                         release_stream()
@@ -345,6 +416,8 @@ class AudioPlayer(QObject):
                         self.duration = 0
                 elif action == "volume":
                     self.volume = value
+                elif action == 'loop':
+                    looping = value
                 elif action == "ended" and value == epoch:
                     release_stream()
                     self.position = self.duration

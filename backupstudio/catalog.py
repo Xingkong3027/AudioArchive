@@ -84,7 +84,7 @@ def session_files(folder):
                    and not p.name.startswith(".") and p.suffix.lower() not in (".json", ".tmp", ".part", ".log")), key=lambda p: p.name)
 
 
-def list_sessions(root, days=None):
+def list_sessions(root, days=None, *, experience_limit=None):
     result = []
     root = Path(root)
     if not root.exists():
@@ -100,7 +100,8 @@ def list_sessions(root, days=None):
                     if re.fullmatch(r"(?:\d{4}-\d{2}-\d{2}_)?\d{2}-\d{2}-\d{2}(?:_\d+)?(?: - .+)?", folder.name):
                         result.append((f"{day.name}  {folder.name.removeprefix(day.name + '_').replace('-', ':', 2)}", folder))
     from .library import list_libraries
-    result.extend(list_libraries(root, days))
+    experiences = list_libraries(root, days if experience_limit is None else None)
+    result.extend(experiences[:experience_limit] if experience_limit else experiences)
     return sorted(result, key=lambda item: str(item[1]), reverse=True)
 
 

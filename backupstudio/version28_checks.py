@@ -43,13 +43,13 @@ def check_version28(app, wait, root, report):
         assert 'API 获取已关闭' in window.experience_text.toPlainText()
         # Restore points and menus are available even after a rollback to zero audio.
         window.history_folder = store.folder; window.display_store(store)
-        assert len(window.history_more_button.menu().actions()) == 9
+        assert any(a.text() == '回退版本' for a in window.history_more_button.menu().actions())
         assert window.history_more_button.isEnabled()
         window.open_history(); wait(lambda: not window.history_task)
         history = window.history_dialog
-        assert history.kind.currentData() == 'experience' and history.proxy.rowCount() == 1
-        history.kind.setCurrentIndex(0); app.processEvents(); assert history.proxy.rowCount() == 0
-        history.kind.setCurrentIndex(1); app.processEvents(); assert history.proxy.rowCount() == 1
+        assert history.kind.currentData() == 'experience' and history.matching_entry_count() == 1
+        history.kind.setCurrentIndex(0); app.processEvents(); assert history.matching_entry_count() == 0
+        history.kind.setCurrentIndex(1); app.processEvents(); assert history.matching_entry_count() == 1
         history.grab().save(str(out / 'AudioArchive-experience-history-zh-CN.png')); history.close()
         wait(lambda: not history.cover_task)
         # Disabled APIs require neither credentials nor an outgoing request.

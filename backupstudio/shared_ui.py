@@ -21,6 +21,7 @@ from .metadata_ui import JobDialog, scroll_page
 from .shared_transfer_ui import SharedTransferPreferences, metadata_policy
 from .shared_import import import_libraries
 from .shared_import_report import ImportFailuresDialog, REASONS
+from .shared import SharedLibrary
 from .storage import atomic_json
 
 
@@ -30,15 +31,11 @@ class SharedHistory(HistoryDialog):
     def __init__(self, parent):
         super().__init__(parent)
         self.setWindowTitle(tr('共享音频库历史'))
+        self.set_library('shared')
         self.kind.setCurrentIndex(self.kind.findData('experience'))
 
     def entry_count(self):
         return sum(row['kind'] in (self.proxy.kind, 'shared-all') for row in self.entries)
-
-    def change_kind(self):
-        super().change_kind()
-        if self.entries:
-            self.set_entries(self.entries)
 
     def choose(self, folder):
         if folder is None:
@@ -52,19 +49,28 @@ class SharedHistory(HistoryDialog):
 
 
 class SharedActions:
+    def shared_catalogue(self):
+        if self.engine.shared:
+            return self.engine.shared
+        cached = getattr(self, 'offline_shared_catalogue', None)
+        if cached is None or cached.root != self.engine.root / 'All':
+            cached = self.offline_shared_catalogue = SharedLibrary(self.engine.root, self.settings.shared_appearance)
+        cached.appearance = self.settings.shared_appearance
+        return cached
+
     def is_shared_view(self):
         return self.view_store is not None and self.view_store.layout.get('mode') == 'shared'
 
     def refresh_shared_view(self, *_):
-        if not self.engine.shared:
+        if not self.engine.shared and self.shared_history is None:
             return
-        library = self.engine.shared
+        library = self.shared_catalogue()
         scope = self.shared_history
         def read(_):
             key, visit = scope if scope is not None else (library.key, '')
             return library.view(key, visit) if scope is not None or key else None
         def show(store):
-            if self.engine.shared is library and self.shared_history == scope:
+            if self.shared_catalogue() is library and self.shared_history == scope and not self.history_folder:
                 if scope is None:
                     self.engine.store = store
                 self.display_store(store)
@@ -78,7 +84,7 @@ class SharedActions:
         chosen = (self.shared_playlist.currentData() or '') if scope == self.shared_playlist_scope else ''
         playlists = sorted(groups.items(), key=lambda item: item[1]['number'])
         entries = [(tr('所有音频'), '', '')] + [(f"{p['number']} · {p['name']}", key, p['color']) for key, p in playlists]
-        if playlists and not shared:
+        if shared or playlists:
             entries.append((tr('未分类'), UNASSIGNED_PLAYLIST, ''))
         color_role = Qt.ItemDataRole.UserRole + 1
         with QSignalBlocker(self.shared_playlist):
@@ -113,7 +119,7 @@ class SharedActions:
         shared = self.is_shared_view()
         playlists = self.view_store.playlists if shared else audio_groups(self.view_store)
         numbers = {key: playlist['number'] for key, playlist in playlists.items()}
-        tail = (1 + max(numbers.values(), default=0), '' if shared else UNASSIGNED_PLAYLIST)
+        tail = (1 + max(numbers.values(), default=0), UNASSIGNED_PLAYLIST)
         def owner(i):
             return min(((numbers[pid], pid) for pid, _, _ in self.model.rows[i].get('playlists', ()) if pid in numbers),
                        default=tail)
@@ -137,7 +143,7 @@ class SharedActions:
             for key, p in sorted(view.playlists.items(), key=lambda item: item[1]['number']):
                 sub.addAction(f"{p['number']} · {p['name']}", lambda checked=False, pid=key: self.edit_shared_members(pid))
         selected_playlist = self.shared_playlist.currentData()
-        if selected_playlist:
+        if selected_playlist in view.playlists:
             menu.addAction(tr('从当前歌单移除'), lambda: self.edit_shared_members(selected_playlist, True))
         menu.addSeparator()
         menu.addAction(tr('复制文件'), lambda: self.shared_transfer(False, True))
@@ -157,9 +163,13 @@ class SharedActions:
         if dialog is None:
             dialog = self.shared_history_dialog = SharedHistory(self)
             dialog.chosen.connect(self.choose_shared_history)
-            dialog.refresh_requested.connect(lambda: self.load_shared_history(dialog.all_days))
+            dialog.refresh_requested.connect(lambda: self.load_shared_history(force=True))
             dialog.all_requested.connect(lambda: self.load_shared_history(True))
             dialog.stop_requested.connect(self.stop_shared_history)
+            dialog.finished.connect(self.stop_shared_history)
+            dialog.library_changed.connect(self.change_history_library)
+            dialog.delete_requested.connect(self.delete_history_entry)
+        dialog.set_library('shared')
         dialog.show()
         dialog.raise_()
         self.load_shared_history()
@@ -168,6 +178,11 @@ class SharedActions:
         if scope is None:
             self.select_session(None)
             return
+        self.history_folder = None
+        self.browse_token += 1
+        self.browse_next = None
+        if self.browse_task:
+            self.browse_task.requestInterruption()
         self.shared_history = tuple(scope)
         self.update_session_label()
         self.refresh_shared_view()
@@ -176,31 +191,34 @@ class SharedActions:
         self.shared_history_request += 1
         self.shared_history_dialog.set_loading(False)
 
-    def load_shared_history(self, all_days=False):
-        library = self.engine.shared
+    def load_shared_history(self, all_days=None, force=False):
+        library = self.shared_catalogue()
         dialog = self.shared_history_dialog
         self.shared_history_request += 1
         request = self.shared_history_request
-        days = self.settings.history_days
-        dialog.days, dialog.all_days = days, all_days or not days
+        dialog.set_limits(self.settings.history_days, self.settings.history_experiences)
+        if all_days is not None:
+            dialog.all_days = all_days
         dialog.set_loading(True)
-        limit = 0 if dialog.all_days else days
+        self.request_history_usage(dialog, force)
+        days = dialog.limit_for('time')
+        experience_limit = dialog.limit_for('experience')
         def read(cancelled):
             if cancelled():
                 return [], ''
             try:
-                return library.history_entries(limit), ''
-            except (OSError, ValueError) as exc:
+                return library.history_entries(days, experience_limit=experience_limit), ''
+            except (OSError, ValueError, TypeError, KeyError, AttributeError) as exc:
                 return [], str(exc)
         def show(result):
-            if self.engine.shared is library and self.shared_history_request == request:
+            if self.shared_catalogue() is library and self.shared_history_request == request and not self.close_pending:
                 dialog.cover_cache.clear()
                 dialog.set_entries(*result)
                 dialog.set_loading(False)
         self.run_io(read, show, tr('读取共享音频库…'), foreground=False)
 
     def mutate_shared(self, callback, label):
-        library = self.engine.shared
+        library = self.shared_catalogue()
         view = self.view_store
         if not self.is_shared_view() or self.group_edit_busy():
             return
@@ -218,8 +236,8 @@ class SharedActions:
             edited, live, error = result
             if error:
                 self.notify_error(error)
-            elif self.engine.shared is library:
-                if live is not None and self.engine.store is not None:
+            elif self.shared_catalogue() is library:
+                if self.engine.shared is library and live is not None and self.engine.store is not None:
                     self.engine.store = live
                 if self.view_store and self.view_store.session_id == view.session_id:
                     self.display_store(edited)
@@ -354,19 +372,18 @@ class SharedActions:
     def shared_playlists(library, data, key):
         return library.experience(data, key)['playlists'] if key else data['playlists']
 
-    def shared_playlist_menu(self, point):
-        key = self.shared_playlist.currentData()
+    def shared_playlist_records(self, key):
+        view = self.view_store
         if not key:
-            return
-        if not self.is_shared_view():
-            self.group_context_menu({'group_id': '' if key == UNASSIGNED_PLAYLIST else key}, point)
-            return
-        menu = QMenu(self)
-        menu.addAction(tr('编辑歌单'), lambda: self.edit_shared_playlist(key))
-        menu.addAction(tr('复制歌单内文件'), lambda: self.shared_transfer(False, True, playlist=key))
-        menu.addAction(tr('导出歌单内文件'), lambda: self.shared_transfer(False, False, playlist=key))
-        menu.addAction(tr('解散歌单'), lambda: self.dissolve_shared_playlist(key))
-        menu.exec(self.shared_playlist.mapToGlobal(point))
+            return view.records
+        if key == UNASSIGNED_PLAYLIST:
+            classified = {digest for playlist in view.playlists.values() for digest in playlist['members']}
+            return [record for record in view.records if record.id not in classified]
+        playlist = view.playlists.get(key)
+        if not playlist:
+            return []
+        members = set(playlist['members'])
+        return [record for record in view.records if record.id in members]
 
     def edit_shared_playlist(self, key=None):
         view = self.view_store
@@ -444,9 +461,11 @@ class SharedActions:
                     data['audio'][rid]['options']['shared_alias'] = title
         self.mutate_shared(save, '正在保存显示名称…')
 
-    def shared_delete(self, globally):
-        ids = self.shared_ids()
-        if not ids or self.group_edit_busy():
+    def shared_delete(self, globally, *, playlist=None):
+        if not self.is_shared_view() or self.group_edit_busy():
+            return
+        ids = self.shared_ids() if playlist is None else [record.id for record in self.shared_playlist_records(playlist)]
+        if not ids:
             return
         key = self.view_store.key
         if not key and not globally:
@@ -469,13 +488,14 @@ class SharedActions:
         layout.addWidget(buttons)
         if dialog.exec() == QDialog.DialogCode.Accepted:
             block = blacklist.isChecked()
-            if globally and self.current_path in self.selected_paths():
+            if globally and self.current_path and Path(self.current_path).stem in ids:
                 self.release_player()
             def remove(library, scope, cancelled):
                 library.remove(scope, ids, globally=globally, blacklist=block, cancelled=cancelled)
-                self.engine.committed = {name: item for name, item in self.engine.committed.items()
-                                         if item[1].stem not in ids or (not globally and scope != library.key)}
-                self.engine.denied.clear()
+                if self.engine.shared is library:
+                    self.engine.committed = {name: item for name, item in self.engine.committed.items()
+                                             if item[1].stem not in ids or (not globally and scope != library.key)}
+                    self.engine.denied.clear()
             self.mutate_shared(remove, '正在更新共享库音频…')
         dialog.deleteLater()
 
@@ -498,10 +518,9 @@ class SharedActions:
     def shared_transfer(self, all_files, clipboard, *, playlist=None):
         if not self.is_shared_view() or self.group_edit_busy():
             return
-        view, library = self.view_store, self.engine.shared
-        if playlist:
-            members = set(view.playlists[playlist]['members'])
-            records = [r for r in view.records if r.id in members]
+        view, library = self.view_store, self.shared_catalogue()
+        if playlist is not None:
+            records = self.shared_playlist_records(playlist)
         else:
             records = self.transfer_records(all_files)
         if not records:

@@ -49,7 +49,8 @@ def check_version27(app, wait, root, report):
                     name='Saved Game', place_id='100', universe_id='200', server_id='saved-server')
         atomic_json(store.folder / 'experience.json', info)
         native.display_store(store); app.processEvents()
-        assert not native.history_more_button.isVisible()
+        assert native.history_more_button.isVisible()
+        assert not any(action.isVisible() for action in native.legacy_more)
         assert '2026-10-03_' in native.last_backup_label.text()
         preferences = SettingsDialog(native.settings, native)
         assert not hasattr(preferences, 'history_metadata_button')
@@ -57,7 +58,7 @@ def check_version27(app, wait, root, report):
         preferences.close(); preferences.deleteLater()
         native.history_folder = store.folder; native.display_store(store); app.processEvents()
         assert native.history_more_button.isVisible()
-        assert [a.text() for a in native.history_more_button.menu().actions()] == ['补充元数据', '还原元数据', '重命名所有文件']
+        assert [a.text() for a in native.legacy_more if a.isVisible()] == ['补充元数据', '还原元数据', '重命名所有文件']
         old = store.records[0].filename; record_id = store.records[0].id
         selected_row = next(i for i in range(native.proxy.rowCount()) if native.proxy_row(i)['id'] == record_id)
         native.table.setFocus(); native.table.selectRow(selected_row); native.copy_selected()

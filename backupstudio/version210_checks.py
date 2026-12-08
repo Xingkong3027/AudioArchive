@@ -70,7 +70,9 @@ def check_version210(app, wait, root, report):
         if window.memory_task: window.memory_task.requestInterruption()
         wait(lambda: not window.memory_task and not window.cover_task and not window.list_wave_task)
         window.model.covers.clear(); window.model.waveforms.clear()
-        with patch.object(window.audio_cache, 'acquire', side_effect=OSError('temporary disk outage')):
+        outage = OSError('temporary disk outage')
+        with (patch.object(window.audio_cache, 'acquire', side_effect=outage),
+              patch.object(window.audio_cache, 'acquire_audio', side_effect=outage)):
             window.load_visible_covers(); window.load_list_waveform()
             wait(lambda: not window.cover_task and not window.list_wave_task)
             assert not window.model.covers and not window.model.waveforms

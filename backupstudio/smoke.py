@@ -197,6 +197,8 @@ def run_smoke(app, report):
             list_checks += check_shared_presentation(app, wait, root, report)
             from .transfer_checks import check_transfers
             list_checks += check_transfers(app, wait, root, report)
+            from .history_maintenance_checks import check_history_maintenance
+            list_checks += check_history_maintenance(app, wait, root, report)
             result = {"ok": True, "checks": ["background backup", "byte-preserving JSON index", "file URL clipboard", "embedded cover thumbnails", "waveform cache", "miniaudio null-device playback", "pause/resume", "seek while paused and playing", "waveform release behavior", "search", "820x600 layout", "adaptive panels", "pause/resume session boundary"] + list_checks, "elapsed_seconds": round(time.perf_counter() - started, 3)}
             import os
             if os.environ.get("AUDIO_ARCHIVE_CHECK_NETWORK") == "1":

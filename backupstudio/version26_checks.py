@@ -57,7 +57,8 @@ def check_version26(app, wait, root, report):
         atomic_json(store.folder / 'experience.json', info)
         atomic_bytes(store.folder / 'experience.png', png); atomic_bytes(store.folder / 'folder.ico', ico)
         native.display_store(store); app.processEvents()
-        assert not native.history_more_button.isVisible()
+        assert native.history_more_button.isVisible()
+        assert not any(action.isVisible() for action in native.legacy_more)
         menus = [action.text() for action in native.menuBar().actions()[0].menu().actions()]
         assert '快速另存为全部音频' in menus and '另存为全部音频(详细)' in menus
         assert not any('导出整个会话' in text for text in menus)
@@ -137,7 +138,8 @@ def check_version26(app, wait, root, report):
         assert all('Saved History Game' in read_comments(store.folder / record.filename)[0]
                    for record in store.records if record.original_name != 'incoming-during-tags.ogg')
         native.history_folder = None; native.display_store(store); app.processEvents()
-        assert not native.history_more_button.isVisible()
+        assert native.history_more_button.isVisible()
+        assert not any(action.isVisible() for action in native.legacy_more)
         # Experience completion plus resize must leave painting active throughout.
         native.settings.experience_enabled = native.engine.experience.settings.experience_enabled = True
         archive = native.engine.experience

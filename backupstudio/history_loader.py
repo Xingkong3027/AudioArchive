@@ -15,14 +15,14 @@ def basic_entry(folder):
         import datetime as dt
         try:
             summary = json.loads((folder / '.library-summary.json').read_text('utf-8'))
-            when = dt.datetime.fromtimestamp(summary['last_activity'])
-        except (OSError, ValueError, KeyError, TypeError):
+            when = dt.datetime.fromtimestamp(float(summary['last_activity']))
+        except (OSError, ValueError, KeyError, TypeError, OverflowError):
             summary = {}; when = dt.datetime.fromtimestamp(folder.stat().st_mtime)
         return dict(folder=str(folder), day=when.strftime('%Y-%m-%d'), time=when.strftime('%H-%M-%S'),
                     name=summary.get('name') or folder.name, count=summary.get('count'), server_id='',
                     place_id=summary.get('place_id', ''), universe_id=summary.get('universe_id', ''),
                     status=tr('读取中'), description='', kind='experience', visits=summary.get('visits', 0),
-                    restore_count=summary.get('restore_count', 0))
+                    restore_count=summary.get('restore_count', 0), activity=when.timestamp())
     return dict(kind='time', folder=str(folder), day=folder.parent.name,
                 time=folder.name.split(' - ', 1)[0].removeprefix(folder.parent.name + '_'),
                 name=folder.name.split(' - ', 1)[-1] if ' - ' in folder.name else tr('尚无体验信息'),
@@ -31,7 +31,10 @@ def basic_entry(folder):
 
 def stamp(folder):
     values = []
-    for path in (folder, folder / 'index.json', folder / 'experience.json'):
+    paths = [folder, folder / 'index.json', folder / 'experience.json']
+    if folder.parent.name == 'Experiences':
+        paths.append(folder / '.library-summary.json')
+    for path in paths:
         try:
             stat = path.stat()
             values.append((stat.st_mtime_ns, stat.st_size))
@@ -40,7 +43,7 @@ def stamp(folder):
     return values
 
 
-def stream_history(root, emit, cancelled=lambda: False, days=7, cache_folder=None, force=False):
+def stream_history(root, emit, cancelled=lambda: False, days=7, cache_folder=None, force=False, *, experience_limit=None):
     root = Path(root)
     cache_path = (Path(cache_folder) / (hashlib.sha256(str(root.resolve()).encode()).hexdigest() + '.json')) if cache_folder else None
     cache = {}
@@ -51,7 +54,7 @@ def stream_history(root, emit, cancelled=lambda: False, days=7, cache_folder=Non
                 cache = {}
         except (OSError, ValueError):
             pass
-    folders = [folder for _, folder in list_sessions(root, days)]
+    folders = [folder for _, folder in list_sessions(root, days, experience_limit=experience_limit)]
     pending, batch, updated = [], [], {}
     last = time.monotonic()
     def publish(item, immediate=False):
@@ -70,7 +73,7 @@ def stream_history(root, emit, cancelled=lambda: False, days=7, cache_folder=Non
             signature = []
         saved = cache.get(str(folder), {})
         if (isinstance(saved, dict) and saved.get('stamp') == json.loads(json.dumps(signature))
-                and isinstance(saved.get('item'), dict) and 'fetch_error' in saved['item']):
+                and isinstance(saved.get('item'), dict) and 'size_bytes' in saved['item']):
             item = saved['item']
             updated[str(folder)] = saved
         else:
@@ -84,15 +87,17 @@ def stream_history(root, emit, cancelled=lambda: False, days=7, cache_folder=Non
     for folder, signature in pending:
         if cancelled():
             raise InterruptedError(tr('历史加载已停止'))
-        item = dict(basic_entry(folder), fetch_error='')
+        item = dict(basic_entry(folder), fetch_error='', size_bytes=None)
         try:
             index = json.loads((folder / 'index.json').read_text(encoding='utf-8'))
             if not isinstance(index, dict) or not isinstance(index.get('files'), list):
                 raise ValueError('invalid index')
-            item.update(count=len(index['files']), session_id=index.get('session_id', ''), status=tr('未识别'))
+            size = sum(item['size'] for item in index['files'] if isinstance(item, dict)
+                       and type(item.get('size')) is int and item['size'] >= 0)
+            item.update(count=len(index['files']), size_bytes=size, session_id=index.get('session_id', ''), status=tr('未识别'))
         except (OSError, ValueError, TypeError):
             try:
-                count = 0
+                count = size = 0
                 with os.scandir(folder) as entries:
                     for entry in entries:
                         if cancelled():
@@ -100,7 +105,8 @@ def stream_history(root, emit, cancelled=lambda: False, days=7, cache_folder=Non
                         path = Path(entry.name)
                         if entry.is_file(follow_symlinks=False) and not path.name.startswith('.') and path.name.lower() not in SIDECARS and path.suffix.lower() not in ('.json', '.jsonl', '.tmp', '.part', '.log'):
                             count += 1
-                item.update(count=count, status=tr('可重建索引'))
+                            size += entry.stat(follow_symlinks=False).st_size
+                item.update(count=count, size_bytes=size, status=tr('可重建索引'))
             except InterruptedError:
                 raise
             except OSError:

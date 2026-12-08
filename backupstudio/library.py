@@ -2,6 +2,7 @@
 from dataclasses import replace
 from pathlib import Path
 import json
+from math import isfinite
 import os
 import time
 import uuid
@@ -35,14 +36,22 @@ def list_libraries(root, days=None):
             continue
         try:
             summary = json.loads((folder / '.library-summary.json').read_text('utf-8'))
-            if summary.get('last_activity', 0) < cutoff:
+            activity = float(summary['last_activity'])
+            if not isfinite(activity):
+                raise ValueError('Invalid library activity')
+            if activity < cutoff:
                 continue
-            result.append((str(summary.get('last_activity', 0)), folder))
-        except (OSError, ValueError, TypeError, AttributeError):
+            result.append((activity, folder))
+        except (OSError, ValueError, TypeError, AttributeError, KeyError):
             # Interrupted summary writes never make a valid indexed library vanish.
             if (folder / 'index.json').is_file():
-                result.append(('', folder))
-    return sorted(result, reverse=True)
+                try:
+                    activity = folder.stat().st_mtime
+                except OSError:
+                    continue
+                if activity >= cutoff:
+                    result.append((activity, folder))
+    return [(str(activity), folder) for activity, folder in sorted(result, reverse=True)]
 
 
 class LibraryManager:
