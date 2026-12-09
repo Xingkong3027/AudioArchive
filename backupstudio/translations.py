@@ -1024,3 +1024,49 @@ ENGLISH.update({
     '加载全部会话': 'Load all sessions',
     '全部会话': 'All sessions',
 })
+
+ENGLISH.update({
+    '自定义': 'Custom',
+    '倍速': 'Speed',
+    '随速变调': 'Link pitch',
+    '变调': 'Pitch',
+    '上首': 'Prev',
+    '滚轮调整 0.1×，按住 Shift 调整 0.01×，中键恢复 x1.0。': 'Scroll for 0.1× steps, hold Shift for 0.01× steps, or middle-click to reset.',
+    '开启时倍速会改变音调，关闭时保留原音调。': 'On changes pitch with speed. Off preserves the original pitch.',
+    '打开会话后自动统计占用': 'Automatically measure disk usage when opening history',
+    '存储占用': 'Disk usage',
+    '点击统计空间': 'Measure disk usage',
+    '有未完成的文件操作，请刷新会话后再编辑歌单。': 'A file operation is pending. Refresh the session before editing playlists.',
+})
+
+ENGLISH.update({'播放模式': 'Playback mode', '顺序': 'In order', '按歌单顺序': 'Playlist order'})
+
+ENGLISH.update({
+    '格式转换': 'Format conversion',
+    '不转换格式': 'Keep source format',
+    '仅转换其他格式': 'Convert other formats only',
+    '全部重新转换': 'Re-encode all files',
+    '目标格式': 'Output format',
+    '保留原有元数据与封面': 'Keep source tags and artwork',
+    '仅转换其他格式时，已经是目标编码的文件保留原音频数据。': 'Files already using the target codec keep their audio bytes in Convert other formats only mode.',
+    '原标签无法完整读取': 'Some source tags could not be read',
+    '无法打开转换后的音频。': 'Could not open the converted audio.',
+    '转换后的封面未通过校验。': 'Artwork in the converted file failed verification.',
+    '转换后的标签校验不一致：{0}': 'Converted tags differ on read-back: {0}',
+    '目标格式无法完整迁移这些标签：{0}': 'The target format could not fully preserve these tags: {0}',
+    '此版本的编码器无法写入目标格式。': 'This build cannot encode the selected output format.',
+    '转换后的音频未通过格式、采样率或时长校验。': 'Converted audio failed format, sample-rate, or duration verification.',
+    '源：{0}': 'Source: {0}',
+    '输出：{0}': 'Output: {0}',
+    '音频处理明细': 'Audio transfer details',
+    '此处显示前 300 项，可导出完整明细。': 'Showing up to 300 entries. Export the report for all details.',
+    '导出明细…': 'Export details…',
+    '导出明细': 'Export details',
+    '无法保存明细': 'Could not save the report',
+    '生成 {0} / {1} 个文件 · {2} 项提示或错误': 'Produced {0} / {1} files · {2} warnings or errors',
+})
+
+ENGLISH.update({
+    '输出目录：{0}': 'Output folder: {0}',
+    '全部重新转换会再次编码已有的 MP3 或 Ogg Vorbis。': 'Re-encode all files also re-encodes existing MP3 or Ogg Vorbis audio.',
+})

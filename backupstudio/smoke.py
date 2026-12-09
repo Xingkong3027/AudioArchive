@@ -120,6 +120,12 @@ def run_smoke(app, report):
                 assert window.tabs.count() == (4 if width < 1000 else 0)
                 assert window.centralWidget().rect().contains(window.player_panel.geometry())
                 assert window.wave.height() >= 70
+                assert window.play_mode.parentWidget() is window.player_transport
+                assert not window.player_options_below
+                player_controls = (window.stop_button, window.play_mode, window.speed_box, window.speed_pitch, window.volume)
+                positions = [control.mapTo(window.player_panel, control.rect().center()).x()
+                             for control in player_controls]
+                assert all(left < right for left, right in zip(positions, positions[1:]))
                 assert window.wave.y() + window.wave.height() <= window.play_button.mapTo(window.player_panel, window.play_button.rect().topLeft()).y()
                 window.grab().save(str(report.parent / f"AudioArchive-{label}.png"))
                 assert window.table.viewport().height() >= 75, (label, window.table.viewport().height())
@@ -199,6 +205,8 @@ def run_smoke(app, report):
             list_checks += check_transfers(app, wait, root, report)
             from .history_maintenance_checks import check_history_maintenance
             list_checks += check_history_maintenance(app, wait, root, report)
+            from .playback_speed_checks import check_playback_speed
+            list_checks += check_playback_speed(app, wait, root)
             result = {"ok": True, "checks": ["background backup", "byte-preserving JSON index", "file URL clipboard", "embedded cover thumbnails", "waveform cache", "miniaudio null-device playback", "pause/resume", "seek while paused and playing", "waveform release behavior", "search", "820x600 layout", "adaptive panels", "pause/resume session boundary"] + list_checks, "elapsed_seconds": round(time.perf_counter() - started, 3)}
             import os
             if os.environ.get("AUDIO_ARCHIVE_CHECK_NETWORK") == "1":

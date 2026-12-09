@@ -144,16 +144,43 @@ class GroupActions:
         self.update_actions()
         self.schedule_covers()
 
-    def change_groups(self, view, action):
+    def run_playlist_save(self, work, apply):
+        self.library_busy = True
+        def save(cancelled):
+            try:
+                return work(cancelled), ''
+            except Exception as exc:
+                return None, str(exc)
+        def done(result):
+            self.library_busy = False
+            value, error = result
+            if error:
+                self.notify_error(error)
+            else:
+                apply(value)
+                self.status_label.setText(tr('歌单已保存。'))
+            self.update_actions()
+        self.run_io(save, done, tr('正在保存歌单…'), foreground=False)
+        self.update_actions()
+
+    def change_groups(self, view, action, *, membership_only=False):
         if not view or not self.view_store or self.view_store.session_id != view.session_id or self.group_edit_busy():
             self.notify_error(tr('请等待当前文件处理任务结束。'))
             return
         viewed_records = list(view.records)
-        def work(store, _):
-            # Preserve the IDs assigned while browsing a legacy session.
+        def work(_):
+            store = self.resolve_transfer_store(view.folder, view.session_id, viewed_records)
+            folder = store.folder
+            if (any((folder / name).exists() for name in ('.restore/transaction.json', '.delete-transaction.json'))
+                    or next(folder.glob('.customize-*.json'), None) or next(folder.glob('.pending-*.json'), None)):
+                raise ValueError(tr('有未完成的文件操作，请刷新会话后再编辑歌单。'))
+            # Include audio discovered while browsing a legacy session.
             known = {record.filename for record in store.records}
-            records = store.records + [record for record in viewed_records if record.filename not in known]
-            groups, records = action(audio_groups(store), records)
+            original = store.records + [record for record in viewed_records if record.filename not in known]
+            groups, records = action(audio_groups(store), original)
+            changed = [record for old, record in zip(original, records) if record is not old and record != old]
+            if membership_only and not changed:
+                return store, ()
             before = store.layout, store.records, store.next_sequence
             store.layout = dict(store.layout, audio_groups=groups)
             store.records = records
@@ -163,13 +190,25 @@ class GroupActions:
             except Exception:
                 store.layout, store.records, store.next_sequence = before
                 raise
-            return store
-        def done(store):
-            if self.view_store and store.session_id == self.view_store.session_id:
+            return store, changed
+        def done(result):
+            store, changed = result
+            if not self.view_store or store.session_id != self.view_store.session_id:
+                return
+            if not membership_only or len(self.model.rows) != len(store.records):
                 self.display_store(store)
-            self.status_label.setText(tr('歌单已保存。'))
-        self.run_library(view.folder, view.session_id, work, done, tr('正在保存歌单…'))
-        self.update_actions()
+                return
+            self.view_store = store
+            self.displayed_index_stamp = self.store_index_stamp(store)
+            groups = audio_groups(store)
+            large_first = self.settings.archive_playlist_color_priority == 'large'
+            self.model.set_playlist_rows({
+                store.folder / record.filename: dict(playlists=playlist_colors(record, groups, large_first),
+                                                     group_id=record.group_id, playlist_ids=record.playlist_ids)
+                for record in changed
+            })
+            self.apply_filter()
+        self.run_playlist_save(work, done)
 
     def create_group(self):
         self.edit_group(assign_selected=True)
@@ -230,7 +269,7 @@ class GroupActions:
                     record = with_playlists(record, [member for member in members if member != key] if remove else members + [key])
                 updated.append(record)
             return groups, updated
-        self.change_groups(view, apply)
+        self.change_groups(view, apply, membership_only=True)
 
     def dissolve_group(self, key):
         view = self.view_store

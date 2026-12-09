@@ -1,4 +1,5 @@
 """Shared library browsing, playlists, and operations on immutable originals."""
+from collections import defaultdict
 from dataclasses import replace
 import hashlib
 import json
@@ -75,6 +76,18 @@ class SharedActions:
                     self.engine.store = store
                 self.display_store(store)
         self.run_io(read, show, tr('读取共享音频库…'), foreground=False)
+
+    def shared_playlist_colors(self, store, wanted=None):
+        priority = -1 if self.settings.shared_playlist_color_priority == 'large' else 1
+        playlists = [(pid, p, False) for pid, p in store.playlists.items()]
+        playlists.extend((pid, p, True) for pid, p in store.global_playlists.items())
+        result = defaultdict(list)
+        for pid, playlist, global_scope in sorted(playlists, key=lambda item: (priority * item[1]['number'], item[2], item[0])):
+            label = tr('全局歌单 · {0}', playlist['name']) if global_scope else playlist['name']
+            members = playlist['members'] if wanted is None else wanted.intersection(playlist['members'])
+            for digest in members:
+                result[digest].append((None if global_scope else pid, label, playlist['color']))
+        return result
 
     def sync_shared_playlists(self, view):
         shared = self.is_shared_view()
@@ -169,6 +182,7 @@ class SharedActions:
             dialog.finished.connect(self.stop_shared_history)
             dialog.library_changed.connect(self.change_history_library)
             dialog.delete_requested.connect(self.delete_history_entry)
+            dialog.usage_requested.connect(lambda: self.request_history_usage(dialog, force=True, manual=True))
         dialog.set_library('shared')
         dialog.show()
         dialog.raise_()
@@ -184,6 +198,7 @@ class SharedActions:
         if self.browse_task:
             self.browse_task.requestInterruption()
         self.shared_history = tuple(scope)
+        self.defer_history_usage()
         self.update_session_label()
         self.refresh_shared_view()
 
@@ -200,6 +215,7 @@ class SharedActions:
         if all_days is not None:
             dialog.all_days = all_days
         dialog.set_loading(True)
+        self.defer_history_usage()
         self.request_history_usage(dialog, force)
         days = dialog.limit_for('time')
         experience_limit = dialog.limit_for('experience')
@@ -418,18 +434,50 @@ class SharedActions:
         self.mutate_shared(save, '正在保存歌单…')
 
     def edit_shared_members(self, key, remove=False):
+        if not self.is_shared_view() or self.group_edit_busy():
+            return
         ids = set(self.shared_ids())
         if not ids:
             return
-        def save(library, scope, _):
+        scope, library = self.view_store.key, self.shared_catalogue()
+
+        def save(_):
             with library.transaction() as data:
                 playlist = self.shared_playlists(library, data, scope)[key]
+                present = set(playlist['members'])
                 valid = data['experiences'][scope]['links'] if scope else data['audio']
-                if remove:
-                    playlist['members'] = [i for i in playlist['members'] if i not in ids]
-                else:
-                    playlist['members'] = list(dict.fromkeys(playlist['members'] + [i for i in ids if i in valid]))
-        self.mutate_shared(save, '正在保存歌单…')
+                changed = ids & present if remove else (ids & valid.keys()) - present
+                if changed:
+                    playlist['members'] = ([i for i in playlist['members'] if i not in changed] if remove
+                                           else playlist['members'] + sorted(changed))
+                result = dict(playlist, members=list(playlist['members']))
+                paths = {digest: library.audio / data['audio'][digest]['filename']
+                         for digest in changed if digest in data['audio']}
+            return result, paths
+
+        def done(result):
+            playlist, paths = result
+            changed = paths.keys()
+            if not changed or self.shared_catalogue() is not library:
+                return
+            live = self.engine.store if self.engine.shared is library else None
+            current = self.view_store if self.is_shared_view() else None
+            for store in (live, current):
+                if store is None:
+                    continue
+                if store.key == scope:
+                    store.playlists[key] = playlist
+                elif not scope:
+                    visible = {record.id for record in store.records}
+                    store.global_playlists[key] = dict(playlist, members=[i for i in playlist['members'] if i in visible])
+            if current is not None and (current.key == scope or not scope):
+                colors = self.shared_playlist_colors(current, set(changed))
+                self.model.set_playlist_rows({
+                    path: dict(playlists=colors[digest]) for digest, path in paths.items()
+                })
+                self.apply_filter()
+
+        self.run_playlist_save(save, done)
 
     def dissolve_shared_playlist(self, key):
         if QMessageBox.question(self, tr('解散歌单'), tr('解散此歌单？音频和体验关联仍会保留。')) != QMessageBox.StandardButton.Yes:
@@ -558,21 +606,21 @@ class SharedActions:
         policy = metadata_policy(options)
         style = options['names']
         metadata_source = self.settings.shared_appearance if options['source'] == 'appearance' else options['source']
-        def work(cancelled):
-            destination = self.clipboard_exports.destination() if clipboard else target
+        destination = self.clipboard_exports.root if clipboard else target
+
+        def work(_, cancelled, progress, issues):
+            output = self.clipboard_exports.destination() if clipboard else destination
             context = view
             if not view.key and policy['fields']:
                 context = type(library)(library.root.parent, metadata_source).view()
-                # The metadata source is independent of the user's display naming choice.
+                # Naming and the source of experience metadata are independent.
                 context.display_names = view.display_names
-            return library.export(context, records, destination, style, policy, cancelled)
-        def done(result):
-            paths, warnings = result
-            if clipboard:
-                if not self.close_pending:
-                    self.copy_archive_files(paths)
-            else:
-                self.status_label.setText(tr('已另存为 {0} 个音频到：{1}', len(paths), Path(paths[0]).parent))
-            for warning in warnings[:20]:
-                self.log(warning)
-        self.run_io(work, done, tr('正在生成共享音频副本…'))
+            if cancelled():
+                raise InterruptedError(tr('操作已取消'))
+            paths, warnings = library.export(context, records, output, style, policy, cancelled,
+                                             options=options, progress=progress, issues=issues)
+            return dict(paths=paths, count=len(paths), warnings=warnings,
+                        folder=str(Path(paths[0]).parent if paths else output))
+
+        title = '复制共享库音频' if clipboard else '导出共享库音频'
+        self.start_transfer_job(title, len(records), work, clipboard=clipboard, destination=destination)

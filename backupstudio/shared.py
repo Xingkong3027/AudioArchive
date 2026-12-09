@@ -13,7 +13,9 @@ import uuid
 from PySide6.QtCore import QLockFile
 
 from .catalog import metadata
-from .exporting import copy_verified, tag_copy
+from .audio_transcode import audio_suffix
+from .exporting import (TRANSFER_ERRORS, add_transfer_issue, available_delivery_name,
+                       copy_verified, stage_delivery)
 from .file_options import clean_component
 from .i18n import tr
 from .storage import Record, SessionStore, atomic_json, file_hash, safe_name
@@ -609,44 +611,64 @@ class SharedLibrary:
                         visit.get('observations', {}).pop(digest, None)
         self.blocked_visit.update(blocked)
 
-    def export(self, view, records, destination, names, tags, cancelled):
+    def export(self, view, records, destination, names, tags, cancelled, *, options=None,
+               progress=lambda _: None, issues=None):
         from .clipboard_cache import batch_name
         from .manual_naming import manual_filename
-        from .file_options import clean_component
         destination = Path(destination).resolve()
         if destination == self.root.resolve() or self.root.resolve() in destination.parents:
             raise ValueError(tr('请选择共享库以外的目标目录。'))
         folder = destination / batch_name()
-        used, warnings = set(), []
-        paths = []
+        options = dict(options or {}, tags=tags)
+        used, warnings, paths = set(), [], []
         with tempfile.TemporaryDirectory(prefix='.audio-export-', dir=destination) as staging:
             staged = Path(staging) / 'files'
             staged.mkdir()
-            for record in records:
+            for index, record in enumerate(records):
+                if cancelled():
+                    raise InterruptedError(tr('操作已取消'))
                 source = self.audio_path(record.id, asdict(record))
-                name = {'display': view.display_names[record.id], 'hash': source.name,
+                name = {'display': view.display_names.get(record.id, source.name), 'hash': source.name,
                         'original': record.original_name or source.name}[names]
                 stem = clean_component(Path(name).stem if names != 'original' else Path(name).name.removesuffix(source.suffix), 110)
+                suffix = audio_suffix(source, options)
                 try:
-                    name = manual_filename(stem, source.suffix)
+                    name = manual_filename(stem, suffix)
                 except ValueError:
-                    stem, name = record.id, source.name
-                number = 2
-                while name.casefold() in used:
-                    name = f'{stem} ({number}){source.suffix}'
-                    number += 1
-                used.add(name.casefold())
-                copy_verified(source, staged / name, record.id, cancelled)
-                if tags.get('fields'):
+                    name = record.id + suffix
+                name = available_delivery_name(name, used)
+                output = staged / name
+
+                def file_progress(fraction):
+                    progress((index, len(records), source.name, fraction))
+
+                if issues is not None:
+                    file_progress(0)
+                try:
                     cover, revision = view.cover_paths.get(record.id, (None, 0))
-                    cover_bytes = (cover.read_bytes() if revision and 'cover' in tags['fields']
+                    cover_bytes = (cover.read_bytes() if revision and 'cover' in tags.get('fields', {})
                                    and cover.is_file() and cover.stat().st_size <= 8 * 1024 * 1024 else b'')
-                    _, notices = tag_copy(staged / name, record, view.record_info.get(record.id, {}),
-                                          cover_bytes, tags, cancelled)
+                    _, notices = stage_delivery(
+                        source, output, replace(record, sha256=record.id), options,
+                        view.record_info.get(record.id, {}), cover_bytes, cancelled,
+                        progress=file_progress,
+                    )
                     warnings.extend(notices)
-                paths.append(str(folder / name))
+                    for notice in notices:
+                        add_transfer_issue(issues, source, name, notice)
+                    paths.append(str(folder / name))
+                except InterruptedError:
+                    raise
+                except TRANSFER_ERRORS as exc:
+                    if issues is None:
+                        raise
+                    output.unlink(missing_ok=True)
+                    warnings.append(str(exc))
+                    add_transfer_issue(issues, source, name, exc, failed=True)
+                progress((index + 1, len(records)))
             if cancelled():
                 raise InterruptedError(tr('操作已取消'))
-            os.utime(staged, None)
-            staged.rename(folder)
-            return paths, warnings
+            if paths:
+                os.utime(staged, None)
+                staged.rename(folder)
+        return paths, warnings

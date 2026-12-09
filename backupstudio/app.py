@@ -21,12 +21,13 @@ from PySide6.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout, 
     QLabel, QPushButton, QFrame, QLineEdit, QComboBox, QTableView, QAbstractItemView,
     QHeaderView, QSplitter, QTabWidget, QStackedWidget, QPlainTextEdit, QSlider,
     QMenu, QFileDialog, QMessageBox, QDialog, QFormLayout, QSpinBox, QCheckBox,
-    QDialogButtonBox, QSizePolicy, QTextBrowser, QScrollArea, QAbstractSpinBox, QTabBar)
+    QDialogButtonBox, QSizePolicy, QTextBrowser, QScrollArea, QAbstractSpinBox, QTabBar, QGridLayout)
 from .config import Settings
 from . import __version__
 from .storage import SessionStore, copy_export, atomic_json
 from .catalog import BackupEngine, browse_session, list_sessions, rebuild_index, verify_session, cover_bytes
 from .audio import AudioPlayer, waveform
+from .playback_ui import PlaybackSpeedBox
 from .audio_details import AudioDetailsActions
 from .platforms import copy_files, flush_clipboard, open_external, reveal_file
 from .clipboard_cache import ClipboardExports
@@ -43,7 +44,7 @@ from .file_options import policy, hide_auxiliary
 from .customization import CustomizationQueue
 from .residual import ResidualMonitor, roblox_running
 from .history_loader import basic_entry
-from .metadata_ui import ArchiveTransferPreferences, TagOptions
+from .metadata_ui import ArchiveTransferPreferences, TagOptions, bind_form_fields
 from .transfer_ui import TransferActions
 from .groups_ui import GroupActions, UNASSIGNED_PLAYLIST, audio_groups, playlist_colors
 from .media_controls import MediaControls
@@ -165,9 +166,8 @@ class SettingsDialog(QDialog):
         self.restore_enabled.setChecked(settings.restore_enabled)
         form.addRow(self.restore_enabled)
         self.restore_count = QSpinBox(); self.restore_count.setRange(1, 100); self.restore_count.setValue(settings.restore_count)
-        self.restore_count.setEnabled(settings.restore_enabled)
-        self.restore_enabled.toggled.connect(self.restore_count.setEnabled)
         form.addRow(tr('保留还原点数量'), self.restore_count)
+        bind_form_fields(form, self.restore_enabled.toggled, self.restore_enabled.isChecked, self.restore_count)
         restore_hint = QLabel(tr('建议保留 10 个。音频版本增量保存；修改前和收录新音频后建立还原点。'))
         restore_hint.setWordWrap(True); form.addRow(restore_hint)
         self.backup_auto_start = QCheckBox(tr('程序启动后自动开启备份'))
@@ -201,6 +201,9 @@ class SettingsDialog(QDialog):
             self.history_experiences.addItem(label, count)
         self.history_experiences.setCurrentIndex(self.history_experiences.findData(settings.history_experiences))
         form.addRow(tr('历史加载范围（按体验）'), self.history_experiences)
+        self.history_storage_auto = QCheckBox(tr('打开会话后自动统计占用'))
+        self.history_storage_auto.setChecked(settings.history_storage_auto)
+        form.addRow(self.history_storage_auto)
         pages = QTabWidget()
         pages.setUsesScrollButtons(True)
         pages.tabBar().setExpanding(False)
@@ -268,8 +271,6 @@ class SettingsDialog(QDialog):
         self.retry_seconds.setRange(5, 3600)
         self.retry_seconds.setValue(settings.experience_retry_seconds)
         self.retry_seconds.setSuffix(tr(' 秒'))
-        self.retry_seconds.setEnabled(self.auto_retry.isChecked())
-        self.auto_retry.toggled.connect(self.retry_seconds.setEnabled)
         exp_form.addRow(tr('失败后等待'), self.retry_seconds)
         self.retry_limit = QSpinBox()
         self.retry_limit.setRange(0, 50)
@@ -281,9 +282,8 @@ class SettingsDialog(QDialog):
             self.retry_reset.addItem(tr(label), value)
         self.retry_reset.setCurrentIndex(max(0, self.retry_reset.findData(settings.experience_retry_reset)))
         exp_form.addRow(tr('重试次数重置'), self.retry_reset)
-        for control in (self.retry_limit, self.retry_reset):
-            control.setEnabled(self.auto_retry.isChecked())
-            self.auto_retry.toggled.connect(control.setEnabled)
+        bind_form_fields(exp_form, self.auto_retry.toggled, self.auto_retry.isChecked,
+                         self.retry_seconds, self.retry_limit, self.retry_reset)
         retry_hint = QLabel(tr('重试次数不含首次请求。按时间重置从最近一次失败算起，“重新获取”会立即重置。'))
         retry_hint.setWordWrap(True)
         exp_form.addRow(retry_hint)
@@ -348,9 +348,10 @@ class SettingsDialog(QDialog):
         self.memory_playback = QCheckBox(tr('将当前会话载入内存以快速试听'))
         self.memory_playback.setChecked(settings.memory_playback); performance_form.addRow(self.memory_playback)
         self.memory_limit_mb = QSpinBox(); self.memory_limit_mb.setRange(64, 4096); self.memory_limit_mb.setSuffix(' MB')
-        self.memory_limit_mb.setValue(settings.memory_limit_mb); self.memory_limit_mb.setEnabled(settings.memory_playback)
-        self.memory_playback.toggled.connect(self.memory_limit_mb.setEnabled)
+        self.memory_limit_mb.setValue(settings.memory_limit_mb)
         performance_form.addRow(tr('试听内存上限'), self.memory_limit_mb)
+        bind_form_fields(performance_form, self.memory_playback.toggled, self.memory_playback.isChecked,
+                         self.memory_limit_mb)
         hint = QLabel(tr('默认按可见区域加载，内存试听关闭。完全加载仍分批进行，优先显示区域。\n内存模式在后台解码当前查看会话，已缓存的音频可快速播放和跳转；切换会话释放旧缓存。\n超过上限或不支持的音频使用磁盘缓存试听；上限不包含界面、解码临时空间和正在播放的音频。'))
         hint.setWordWrap(True); performance_form.addRow(hint); add_settings_page(performance, '性能')
         files = QWidget()
@@ -556,8 +557,7 @@ class MainWindow(AudioDetailsActions, SharedActions, GroupActions, ManualNamingA
         self.memory_timer.timeout.connect(self.load_memory_audio)
         self.engine.audio_cache = self.audio_cache
         self.history_dialog = None
-        self.history_usage_task = None
-        self.history_usage_cache = None
+        self.init_history_usage()
         self.shared_history = None
         self.shared_history_dialog = None
         self.shared_history_request = 0
@@ -888,7 +888,9 @@ class MainWindow(AudioDetailsActions, SharedActions, GroupActions, ManualNamingA
         self.wave.seekRequested.connect(self.seek_preview)
         self.preview_seek = 0
         player_layout.addWidget(self.wave)
-        controls = QHBoxLayout()
+        self.player_transport = QWidget()
+        controls = QHBoxLayout(self.player_transport)
+        controls.setContentsMargins(0, 0, 0, 0)
         self.previous_button = QPushButton(tr('上一首'))
         self.previous_button.clicked.connect(lambda: self.play_neighbor(-1))
         self.play_button = QPushButton(tr('播放'))
@@ -901,20 +903,37 @@ class MainWindow(AudioDetailsActions, SharedActions, GroupActions, ManualNamingA
         self.stop_button = QPushButton(tr('停止'))
         self.stop_button.clicked.connect(self.release_player)
         controls.addWidget(self.stop_button)
-        controls.addStretch()
+        self.player_controls_compact = None
         self.play_mode = QComboBox()
+        self.play_mode.setAccessibleName(tr('播放模式'))
         self.sync_play_modes()
         self.play_mode.currentIndexChanged.connect(self.play_mode_changed)
         controls.addWidget(self.play_mode)
-        controls.addWidget(QLabel(tr('音量')))
+        self.player_options = QWidget()
+        options = QHBoxLayout(self.player_options)
+        options.setContentsMargins(0, 0, 0, 0)
+        self.speed_box = PlaybackSpeedBox(self)
+        self.speed_pitch = QCheckBox(tr('随速变调'))
+        self.speed_pitch.setChecked(True)
+        self.speed_pitch.setToolTip(tr('开启时倍速会改变音调，关闭时保留原音调。'))
+        self.speed_box.speed_changed.connect(self.apply_preview_speed)
+        self.speed_pitch.toggled.connect(self.apply_preview_speed)
+        options.addWidget(self.speed_box)
+        options.addWidget(self.speed_pitch)
+        options.addSpacing(8)
+        options.addWidget(QLabel(tr('音量')))
         self.volume = QSlider(Qt.Orientation.Horizontal)
         self.volume.setRange(0, 100)
         self.volume.setValue(self.settings.volume)
         self.volume.setFixedWidth(95)
         self.volume.valueChanged.connect(lambda value: self.player.set_volume(value / 100))
-        controls.addWidget(self.volume)
-        player_layout.addLayout(controls)
-        for control in (self.wave, self.volume, self.play_mode, self.previous_button,
+        options.addWidget(self.volume)
+        self.player_controls = QGridLayout()
+        self.player_controls.setColumnStretch(0, 1)
+        self.player_controls.addWidget(self.player_transport, 0, 0, Qt.AlignmentFlag.AlignLeft)
+        self.player_options_below = None
+        player_layout.addLayout(self.player_controls)
+        for control in (self.wave, self.volume, self.play_mode, self.speed_pitch, self.previous_button,
                         self.play_button, self.next_button, self.stop_button, self.external_button):
             control.installEventFilter(self)
         outer.addWidget(self.player_panel)
@@ -1024,6 +1043,23 @@ class MainWindow(AudioDetailsActions, SharedActions, GroupActions, ManualNamingA
 
     def adapt_layout(self):
         compact = self.width() < 1000
+        compact_player = self.width() < 1100
+        if compact_player != self.player_controls_compact:
+            self.player_controls_compact = compact_player
+            self.player_transport.setStyleSheet('QPushButton {padding:5px 4px;}' if compact_player else '')
+            self.player_transport.layout().setSpacing(4 if compact_player else 6)
+            self.player_options.layout().setSpacing(4 if compact_player else 6)
+            self.previous_button.setText(tr('上首') if compact_player else tr('上一首'))
+            self.play_mode.setMaximumWidth(128 if compact_player else 186)
+            self.sync_play_modes()
+            self.speed_pitch.setText(tr('变调') if compact_player else tr('随速变调'))
+        controls_width = self.player_transport.sizeHint().width() + self.player_options.sizeHint().width() + 66
+        options_below = self.width() < controls_width
+        if options_below != self.player_options_below:
+            self.player_controls.removeWidget(self.player_options)
+            self.player_controls.addWidget(self.player_options, 1 if options_below else 0, 0 if options_below else 1,
+                                           1, 2 if options_below else 1, Qt.AlignmentFlag.AlignRight)
+            self.player_options_below = options_below
         if compact != self.compact:
             self.source_panel.setParent(None)
             self.backup_panel.setParent(None)
@@ -1608,6 +1644,7 @@ class MainWindow(AudioDetailsActions, SharedActions, GroupActions, ManualNamingA
                 QTimer.singleShot(0, lambda: self.start_history_audio(folder, token) if token == self.browse_token and not self.close_pending else None)
             self.run_io(recover, recovered, tr('恢复未完成的文件处理…'), foreground=False)
             return
+        self.defer_history_usage()
         for reader in (self.cover_task, self.list_wave_task, self.memory_task):
             if reader:
                 reader.requestInterruption()
@@ -1709,6 +1746,8 @@ class MainWindow(AudioDetailsActions, SharedActions, GroupActions, ManualNamingA
             self.history_dialog.finished.connect(self.stop_history_picker)
             self.history_dialog.library_changed.connect(self.change_history_library)
             self.history_dialog.delete_requested.connect(self.delete_history_entry)
+            self.history_dialog.usage_requested.connect(
+                lambda: self.request_history_usage(self.history_dialog, force=True, manual=True))
         self.history_dialog.set_library('archive')
         self.history_dialog.cover_cache.clear()
         self.history_dialog.show()
@@ -1739,6 +1778,7 @@ class MainWindow(AudioDetailsActions, SharedActions, GroupActions, ManualNamingA
         experience_limit = dialog.limit_for('experience')
         seen_paths = set()
         dialog.set_loading(True)
+        self.defer_history_usage()
         self.request_history_usage(dialog, force)
         def action(cancelled):
             return stream_history(root, task.publish, cancelled, days, self.profile / 'history-cache', force,
@@ -1953,15 +1993,7 @@ class MainWindow(AudioDetailsActions, SharedActions, GroupActions, ManualNamingA
         shared = self.is_shared_view()
         archive_playlists = audio_groups(store) if not shared else {}
         large_first = self.settings.archive_playlist_color_priority == 'large'
-        members = defaultdict(list)
-        if shared:
-            priority = -1 if self.settings.shared_playlist_color_priority == 'large' else 1
-            playlists = [(pid, p, False) for pid, p in store.playlists.items()]
-            playlists.extend((pid, p, True) for pid, p in store.global_playlists.items())
-            for pid, playlist, global_scope in sorted(playlists, key=lambda item: (priority * item[1]['number'], item[2], item[0])):
-                name = tr('全局歌单 · {0}', playlist['name']) if global_scope else playlist['name']
-                for digest in playlist['members']:
-                    members[digest].append((None if global_scope else pid, name, playlist['color']))
+        members = self.shared_playlist_colors(store) if shared else {}
         if store:
             for record in store.records:
                 row = {key: value for key, value in vars(record).items() if key not in ('options', 'customized', 'comment_state')}
@@ -2298,6 +2330,7 @@ class MainWindow(AudioDetailsActions, SharedActions, GroupActions, ManualNamingA
         if request_id is None:
             self.play_request_id += 1
             request_id = self.play_request_id
+            self.defer_history_usage()
         if request_id != self.play_request_id or self.close_pending:
             return
         if self.files_mutating or self.scan_renaming:
@@ -2520,20 +2553,28 @@ class MainWindow(AudioDetailsActions, SharedActions, GroupActions, ManualNamingA
         self.media_controls.set_artwork(pixmap)
 
     def sync_play_modes(self):
-        entries = [('播完停止', 'stop'), ('顺序播放', 'list'), ('单曲循环', 'one'), ('全部循环', 'all')]
+        entries = [('stop', '播完停止', '播完停止'), ('list', '顺序播放', '顺序'),
+                   ('one', '单曲循环', '单曲循环'), ('all', '全部循环', '全部循环')]
         if self.shared_playlist.currentData():
-            entries += [('歌单循环', 'group_loop'), ('歌单顺序', 'group_list')]
+            entries += [('group_loop', '歌单循环', '歌单循环'), ('group_list', '歌单顺序', '按歌单顺序')]
+        labels = [tr(short if self.player_controls_compact else full) for _, full, short in entries]
         mode = self.settings.play_mode
         if len(entries) == 4:
             mode = {'group_loop': 'all', 'group_list': 'list'}.get(mode, mode)
         with QSignalBlocker(self.play_mode):
-            if [self.play_mode.itemText(i) for i in range(self.play_mode.count())] != [tr(label) for label, _ in entries]:
+            if [self.play_mode.itemText(i) for i in range(self.play_mode.count())] != labels:
                 self.play_mode.clear()
-                for label, value in entries:
-                    self.play_mode.addItem(tr(label), value)
+                for label, (value, full, _) in zip(labels, entries):
+                    self.play_mode.addItem(label, value)
+                    self.play_mode.setItemData(self.play_mode.count() - 1, tr(full), Qt.ItemDataRole.ToolTipRole)
             self.play_mode.setCurrentIndex(max(0, self.play_mode.findData(mode)))
+        self.play_mode.setToolTip(self.play_mode.currentData(Qt.ItemDataRole.ToolTipRole) or '')
+
+    def apply_preview_speed(self, *_):
+        self.player.set_playback_speed(self.speed_box.speed, self.speed_pitch.isChecked())
 
     def play_mode_changed(self, *_):
+        self.play_mode.setToolTip(self.play_mode.currentData(Qt.ItemDataRole.ToolTipRole) or '')
         self.settings.play_mode = self.play_mode.currentData() or 'stop'
         self.player.set_loop(self.settings.play_mode == 'one')
         self.save_preferences()
@@ -2831,6 +2872,7 @@ class MainWindow(AudioDetailsActions, SharedActions, GroupActions, ManualNamingA
             updated.register_smtc = dialog.register_smtc.isChecked()
             updated.history_days = dialog.history_days.currentData()
             updated.history_experiences = dialog.history_experiences.currentData()
+            updated.history_storage_auto = dialog.history_storage_auto.isChecked()
             updated.residual_enabled = dialog.residual_enabled.isChecked()
             updated.residual_auto = dialog.residual_auto.isChecked()
             updated.hide_sidecars = dialog.hide_sidecars.isChecked()
@@ -3001,6 +3043,7 @@ class MainWindow(AudioDetailsActions, SharedActions, GroupActions, ManualNamingA
 
     def closeEvent(self, event):
         self.close_pending = True
+        self.history_usage_timer.stop()
         self.media_controls.close()
         self.cancel_transfers()
         if self.shared_history_dialog:

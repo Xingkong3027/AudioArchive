@@ -1,5 +1,29 @@
 # 2.13.2 · 2026-12-01
 
+## 2.17.1 (2026-12-09)
+
+- Dim disabled settings and their labels in the dark theme, including dependent copy, export, and numeric options.
+
+## 2.17.0 (2026-12-09)
+
+- Convert copy and export audio to Ogg Vorbis, WAV, MP3, or FLAC while preserving compatible source tags and artwork.
+- Show progress for advanced copy and exports. Report warnings and failed files only when needed, with an exportable report.
+- Replace legacy unlabeled front artwork without leaving duplicate covers.
+
+## 2.16.2 (2026-12-09)
+
+- Apply typed preview speeds immediately, keep a fixed multiplier prefix, and clamp out-of-range input when editing ends.
+
+## 2.16.1 (2026-12-09)
+
+- Put playback modes beside the transport buttons and group speed, pitch, and volume controls on the right.
+
+## 2.16.0 (2026-12-09)
+
+- Add preview speed from 0.01× to 12×, optional pitch preservation, wheel adjustment, and middle-click reset.
+- Keep playback available while saving playlist membership and update only the affected audio rows.
+- Give history and playback loading priority over storage scans, and allow on-demand space measurement.
+
 ## 2.15.3 (2026-12-08)
 
 - Place the centered Load all sessions action within the scrollable history list, after the last session.

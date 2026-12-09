@@ -1,17 +1,19 @@
 """Export and history metadata controllers, separate from the main window layout."""
 from dataclasses import replace
 from pathlib import Path
+import time
 from PySide6.QtCore import QTimer
 from PySide6.QtWidgets import QDialog, QFileDialog
 from .config import archive_transfer_options
 from .i18n import tr
 from .storage import SessionStore
 from .metadata_ui import DetailedExportDialog, HistoryMetadataDialog, HistoryRenameDialog, MetadataRestoreDialog, JobDialog
-from .exporting import export_bundle, export_quick, create_metadata_backup, supplement_batch
+from .exporting import add_transfer_issue, export_bundle, export_quick, create_metadata_backup, supplement_batch
 from .naming import naming_plan
 from .renaming import rename_batch, save_names_before
 from .experience import read_experience
 from .shared_transfer_ui import metadata_policy
+from .transfer_progress import TransferIssuesDialog, TransferProgressDialog
 
 
 def clone_record(record):
@@ -127,78 +129,136 @@ class TransferActions:
             return
         self.begin_export(folder, sid, snapshots, records, destination, None, single)
 
-    def begin_export(self, folder, sid, snapshots, records, destination, options=None, single=None, *, clipboard=False):
-        self.export_pending, stopped = True, [False]
+    def start_transfer_job(self, title, count, work, *, clipboard, destination, prepare=None):
+        self.export_pending = True
+        issues = []
+        stopped = False
+
         def cancel():
-            stopped[0] = True
+            nonlocal stopped
+            stopped = True
             if self.export_task:
                 self.export_task.requestInterruption()
-        title = '高级复制音频' if clipboard else '详细另存为' if options is not None else '快速另存为'
-        progress = JobDialog(tr(title), len(records), cancel, self)
-        self.export_progress = progress; progress.show()
-        def prepare(_):
-            try:
-                source = self.resolve_transfer_store(folder, sid, snapshots)
-                by_id = {record.id: record for record in source.records}
-                chosen = [clone_record(by_id.get(record.id, record)) for record in records]
-                detached = SessionStore(source.folder)
-                detached.session_id, detached.created_at, detached.note = source.session_id, source.created_at, source.note
-                detached.next_sequence = source.next_sequence
-                detached.layout = dict(source.layout)
-                detached.records = [clone_record(record) for record in source.records]
-                existing = {record.id for record in detached.records}
-                detached.records.extend(clone_record(record) for record in snapshots if record.id not in existing)
-                return detached, chosen, ''
-            except Exception as exc:
-                return None, [], str(exc)
-        def launch(result):
+
+        progress = TransferProgressDialog(tr(title), count, cancel, self)
+        self.export_progress = progress
+        progress.show()
+        self.update_actions()
+
+        def complete(result=None, *, error='', cancelled=False):
+            progress.complete()
+            self.export_progress = None
+            if self.close_pending:
+                return
+            if cancelled or stopped:
+                self.log(tr('操作已取消'))
+                return
+            if error:
+                add_transfer_issue(issues, '', destination, error, failed=True)
+            count_done = result['count'] if result else 0
+            if clipboard and count_done:
+                if not self.copy_archive_files(result['paths']):
+                    add_transfer_issue(issues, tr('剪贴板'), result['folder'], self.last_error, failed=True)
+                else:
+                    self.log(tr('已复制 {0} 个文件', count_done))
+            elif count_done:
+                self.status_label.setText(tr('已另存为 {0} 个音频到：{1}', count_done, result['folder']))
+                self.log(self.status_label.text())
+            if issues:
+                summary = tr('生成 {0} / {1} 个文件 · {2} 项提示或错误', count_done, count, len(issues))
+                self.status_label.setText(summary)
+                self.log(summary)
+                location = result['folder'] if result else destination
+                report_summary = summary + '\n' + tr('输出目录：{0}', location)
+                dialog = TransferIssuesDialog(report_summary, issues, self)
+                dialog.show()
+                dialog.raise_()
+
+        def launch(prepared):
             self.export_pending = False
-            source, chosen, error = result
-            if stopped[0] or self.close_pending or error:
-                progress.finish(error or tr('另存为已取消，原备份保持原样。'))
-                self.export_progress = None
-                if error:
-                    self.notify_error(error)
+            value, error, cancelled = prepared
+            if self.close_pending or stopped or error or cancelled:
+                complete(error=error, cancelled=cancelled)
+                self.update_actions()
                 return
             from .app import Task
-            def copy(cancelled):
-                stop = lambda: stopped[0] or cancelled()
-                if options is None:
-                    return export_quick(source, chosen, destination, single, stop, task.progress.emit)
-                target = self.clipboard_exports.destination() if clipboard else destination
-                return export_bundle(source, chosen, target, options, stop, task.progress.emit, clipboard=clipboard)
-            task = Task(copy, self)
+
+            def execute(task_cancelled):
+                last_update = 0
+
+                def publish(update):
+                    nonlocal last_update
+                    now = time.monotonic()
+                    if update[0] >= update[1] or now - last_update >= .09:
+                        last_update = now
+                        task.progress.emit(update)
+
+                try:
+                    result = work(value, lambda: stopped or task_cancelled(), publish, issues)
+                    return result, '', False
+                except InterruptedError:
+                    return None, '', True
+                except Exception as exc:
+                    return None, str(exc), False
+
+            task = Task(execute, self)
+            task.operation_label = title
             self.export_task = task
             task.progress.connect(progress.progress)
-            def accept(result):
-                if clipboard and (stopped[0] or self.close_pending):
-                    progress.finish(tr('操作已取消'))
-                    return
-                if clipboard and not self.copy_archive_files(result['paths']):
-                    progress.finish(self.last_error)
-                    return
-                message = (tr('已复制 {0} 个文件', result['count']) if clipboard else
-                           tr('已另存为 {0} 个音频到：{1}', result['count'], result['folder']))
-                notices = result['warnings']
-                if notices:
-                    message += '\n' + tr('有 {0} 项提示，详情已写入程序日志。', len(notices))
-                progress.finish(message); self.log(message)
-                for notice in notices[:20]:
-                    self.log(notice)
-            def failed(message):
-                if options is not None and (stopped[0] or task.isInterruptionRequested()):
-                    message = tr('另存为已取消，原备份保持原样。')
-                progress.finish(message); self.notify_error(message)
+            task.result.connect(lambda result: complete(result[0], error=result[1], cancelled=result[2]))
+            task.error.connect(lambda message: complete(error=message))
+
             def finished():
-                self.export_task = self.export_progress = None
-                task.deleteLater(); self.update_actions(); self.schedule_covers()
+                self.export_task = None
+                task.deleteLater()
+                self.update_actions()
+                self.schedule_covers()
                 if self.close_pending:
                     self.try_finish_close()
-            task.result.connect(accept); task.error.connect(failed); task.finished.connect(finished)
-            task.start(); self.update_actions()
-        # A short barrier waits for an already-running rename/tag commit. Bulk
-        # copying then runs independently so incoming audio can still be backed up.
-        self.run_io(prepare, launch, tr(title), foreground=False)
+
+            task.finished.connect(finished)
+            task.start()
+
+        if prepare is None:
+            launch((None, '', False))
+        else:
+            def scheduled(stop):
+                if stopped or stop():
+                    return None, '', True
+                try:
+                    return prepare(), '', False
+                except InterruptedError:
+                    return None, '', True
+                except Exception as exc:
+                    return None, str(exc), False
+
+            self.run_io(scheduled, launch, tr(title), foreground=False)
+
+    def begin_export(self, folder, sid, snapshots, records, destination, options=None, single=None, *, clipboard=False):
+        title = '高级复制音频' if clipboard else '详细另存为' if options is not None else '快速另存为'
+
+        def prepare():
+            source = self.resolve_transfer_store(folder, sid, snapshots)
+            by_id = {record.id: record for record in source.records}
+            chosen = [clone_record(by_id.get(record.id, record)) for record in records]
+            detached = SessionStore(source.folder)
+            detached.session_id, detached.created_at, detached.note = source.session_id, source.created_at, source.note
+            detached.next_sequence = source.next_sequence
+            detached.layout = dict(source.layout)
+            detached.records = [clone_record(record) for record in source.records]
+            existing = {record.id for record in detached.records}
+            detached.records.extend(clone_record(record) for record in snapshots if record.id not in existing)
+            return detached, chosen
+
+        def work(prepared, cancelled, progress, issues):
+            source, chosen = prepared
+            if options is None:
+                return export_quick(source, chosen, destination, single, cancelled, progress, issues=issues)
+            target = self.clipboard_exports.destination() if clipboard else destination
+            return export_bundle(source, chosen, target, options, cancelled, progress, clipboard=clipboard, issues=issues)
+
+        # Serialize the small snapshot step with the writer, then copy independently.
+        self.start_transfer_job(title, len(records), work, clipboard=clipboard, destination=destination, prepare=prepare)
 
     def supplement_history(self):
         if not self.history_folder or not self.view_store or self.browse_task:

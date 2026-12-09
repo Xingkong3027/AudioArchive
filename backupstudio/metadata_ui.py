@@ -8,6 +8,20 @@ from .i18n import tr, current_language
 from .naming import NAMING_MODES, prepared_record, requested_name
 
 
+def bind_form_fields(form, changed, is_active, *fields):
+    """Keep dependent inputs and their form labels in the same enabled state."""
+    def update():
+        enabled = is_active()
+        for field in fields:
+            field.setEnabled(enabled)
+            label = form.labelForField(field)
+            if label is not None:
+                label.setEnabled(enabled)
+
+    changed.connect(update)
+    update()
+
+
 class NamingOptions(QWidget):
     def __init__(self, settings, parent=None):
         super().__init__(parent)
@@ -18,12 +32,9 @@ class NamingOptions(QWidget):
             self.mode.addItem(tr(label), value)
         self.mode.setCurrentIndex(max(0, self.mode.findData(settings.filename_mode)))
         layout.addRow(self.enabled); layout.addRow(tr('命名方式'), self.mode)
-        self.mode.setEnabled(False)
-        self.enabled.toggled.connect(self.mode.setEnabled)
         self.preserve_manual = QCheckBox(tr('保留手动命名')); self.preserve_manual.setChecked(True)
         layout.addRow(self.preserve_manual)
-        self.preserve_manual.setEnabled(False)
-        self.enabled.toggled.connect(self.preserve_manual.setEnabled)
+        bind_form_fields(layout, self.enabled.toggled, self.enabled.isChecked, self.mode, self.preserve_manual)
 
 
 class TagOptions(QWidget):
@@ -82,6 +93,32 @@ def scroll_page(widget):
     return scroll
 
 
+class ConversionOptions:
+    def __init__(self, form, options):
+        self.mode = QComboBox()
+        for name, value in (('不转换格式', 'keep'), ('仅转换其他格式', 'different'), ('全部重新转换', 'always')):
+            self.mode.addItem(tr(name), value)
+        self.mode.setCurrentIndex(self.mode.findData(options['conversion_mode']))
+        self.mode.setToolTip(tr('仅转换其他格式时，已经是目标编码的文件保留原音频数据。') + '\n' +
+                             tr('全部重新转换会再次编码已有的 MP3 或 Ogg Vorbis。'))
+        form.addRow(tr('格式转换'), self.mode)
+        self.target = QComboBox()
+        for label, value in (('Ogg Vorbis (.ogg)', 'ogg'), ('WAV (.wav)', 'wav'), ('MP3 (.mp3)', 'mp3'), ('FLAC (.flac)', 'flac')):
+            self.target.addItem(label, value)
+        self.target.setCurrentIndex(self.target.findData(options['target_format']))
+        form.addRow(tr('目标格式'), self.target)
+        self.preserve = QCheckBox(tr('保留原有元数据与封面'))
+        self.preserve.setChecked(options['preserve_source_tags'])
+        form.addRow(self.preserve)
+
+        bind_form_fields(form, self.mode.currentIndexChanged, lambda: self.mode.currentData() != 'keep',
+                         self.target, self.preserve)
+
+    def options(self):
+        return dict(conversion_mode=self.mode.currentData(), target_format=self.target.currentData(),
+                    preserve_source_tags=self.preserve.isChecked())
+
+
 class ArchiveTransferPreferences(QWidget):
     def __init__(self, settings, *, clipboard, parent=None):
         super().__init__(parent)
@@ -109,6 +146,7 @@ class ArchiveTransferPreferences(QWidget):
                 box.setChecked(options[key])
                 self.sidecars[key] = box
                 form.addRow(box)
+        self.conversion = ConversionOptions(form, options)
         self.naming = NamingOptions(replace(settings, filename_mode=options['rename_mode']))
         if clipboard:
             self.naming.enabled.setText(tr('重命名复制的音频'))
@@ -133,6 +171,7 @@ class ArchiveTransferPreferences(QWidget):
 
     def options(self):
         return archive_transfer_options(dict(
+            **self.conversion.options(),
             directory='' if self.clipboard else self.destination.text().strip(),
             skip_dialog=self.skip.isChecked(),
             rename=self.naming.enabled.isChecked(), rename_mode=self.naming.mode.currentData(),

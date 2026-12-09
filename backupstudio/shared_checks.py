@@ -152,7 +152,7 @@ def check_shared(app, wait, root, report):
 
         with patch.object(QDialog, 'exec', export_choices):
             window.shared_transfer(False, True)
-            wait(lambda: not window.io_task and bool(window.copied_paths))
+            wait(lambda: not window.export_task and bool(window.copied_paths))
         saved = Settings.load(profile, str(root))
         assert saved.shared_copy_options['skip_dialog']
         assert saved.shared_copy_options['fields'] == {'album': 'fill'}
@@ -160,7 +160,7 @@ def check_shared(app, wait, root, report):
         first_copy = window.copied_paths
         with patch.object(QDialog, 'exec', side_effect=AssertionError('copy dialog reopened')):
             window.shared_transfer(False, True)
-            wait(lambda: not window.io_task and window.copied_paths != first_copy)
+            wait(lambda: not window.export_task and window.copied_paths != first_copy)
         copied = Path(window.copied_paths[0])
         from mutagen.oggvorbis import OggVorbis
         assert copied.is_file() and copied.parent.parent.name == 'clipboard-exports'
@@ -190,7 +190,7 @@ def check_shared(app, wait, root, report):
             QFileDialog, 'getExistingDirectory', side_effect=AssertionError('saved export folder was ignored')
         ):
             window.shared_transfer(False, False)
-            wait(lambda: not window.io_task)
+            wait(lambda: not window.export_task)
         exported = list(ui_export.glob('*/cache-A.ogg'))
         assert len(exported) == 1 and file_hash(exported[0]) == digest
         window.refresh_button.click()

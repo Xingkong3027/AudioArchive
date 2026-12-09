@@ -13,6 +13,15 @@ from dataclasses import dataclass
 from PySide6.QtCore import QObject, Signal, QTimer
 
 
+NORMAL_SPEED = 100
+MIN_SPEED = 1
+MAX_SPEED = 1200
+
+
+def clamp_playback_speed(value):
+    return max(MIN_SPEED, min(MAX_SPEED, value))
+
+
 @dataclass(frozen=True)
 class AudioInfo:
     duration: float
@@ -250,6 +259,7 @@ class AudioPlayer(QObject):
         self.duration = 0.0
         self.path = None
         self.volume = .7
+        self._requested_rate = NORMAL_SPEED, True
         self._thread = None
         self._device_factory = device_factory
         self._selection_token = 0
@@ -267,6 +277,13 @@ class AudioPlayer(QObject):
     def load(self, path, lease=None, pcm=None, *, duration=0, position=0, loop=False):
         self._selection_token += 1
         self.command("load", (str(path), self._selection_token, lease, pcm, duration, position, loop))
+
+    def set_playback_speed(self, speed, change_pitch):
+        setting = clamp_playback_speed(speed), bool(change_pitch)
+        if setting != self._requested_rate:
+            self._requested_rate = setting
+            if self._thread is not None:
+                self.command('rate')
 
     def set_loop(self, enabled):
         if self._thread is not None:
@@ -314,6 +331,7 @@ class AudioPlayer(QObject):
         playback_lease = None
         pcm = None
         looping = False
+        speed, change_pitch = self._requested_rate
 
         def release_stream():
             nonlocal stream, generator, epoch
@@ -336,12 +354,16 @@ class AudioPlayer(QObject):
             stream = PlaybackFrames(self.path, pcm, rate)
             if self.position:
                 stream.seek(int(self.position * rate))
+            renderer = stream
+            if speed != NORMAL_SPEED:
+                from .playback_rate import RateFrames
+                renderer = RateFrames(stream, rate, speed, change_pitch)
             token = epoch
             def callback():
                 needed = yield b""
                 while token == epoch:
                     try:
-                        frames = stream.fill(needed, looping)
+                        frames = renderer.fill(needed, looping)
                     except Exception as exc:
                         self.commands.put(("decode_error", (token, str(exc))))
                         return
@@ -351,7 +373,7 @@ class AudioPlayer(QObject):
                     # Apply gain to our PCM stream; this works across miniaudio versions
                     # and never changes the system-wide output volume.
                     data = frames if self.volume == 1 else (np.frombuffer(frames, dtype=np.int16).astype(np.float32) * self.volume).astype(np.int16).tobytes()
-                    position = stream.position / rate
+                    position = renderer.position / rate
                     needed = yield data
                     if token == epoch:
                         self.position = min(self.duration, position)
@@ -418,6 +440,13 @@ class AudioPlayer(QObject):
                     self.volume = value
                 elif action == 'loop':
                     looping = value
+                elif action == 'rate':
+                    new_speed, new_pitch = self._requested_rate
+                    changed = new_speed != speed or (speed != NORMAL_SPEED and new_pitch != change_pitch)
+                    speed, change_pitch = new_speed, new_pitch
+                    if changed and self.state == 'playing' and self.position < self.duration:
+                        release_stream()
+                        start_at(self.position)
                 elif action == "ended" and value == epoch:
                     release_stream()
                     self.position = self.duration

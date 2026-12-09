@@ -73,8 +73,7 @@ def read_comments(path):
 
 def apply_comment(audio, record, mode, plan):
     """Return (complete, changed); ownership survives retries/restarts in the index."""
-    from mutagen.mp3 import MP3
-    from mutagen.id3 import COMM, Encoding
+    from mutagen.id3 import COMM, Encoding, ID3
     text, complete, signature = plan
     existing = comment_values(audio)
     owner = record.comment_state.get('written_hash')
@@ -93,7 +92,7 @@ def apply_comment(audio, record, mode, plan):
             record.comment_state['input_hash'] = signature
             return complete, False
         base = record.comment_state.get('append_base', existing)
-        if isinstance(audio, MP3):
+        if isinstance(audio.tags, ID3):
             frames = audio.tags.getall('COMM')
             frame = audio.tags.get(record.comment_state.get('append_frame', ''))
             if frame is None:
@@ -114,7 +113,7 @@ def apply_comment(audio, record, mode, plan):
         return complete, True
     changed = bool(text) and existing != [text]
     if changed:
-        if isinstance(audio, MP3):
+        if isinstance(audio.tags, ID3):
             audio.tags.delall('COMM')
             audio.tags.add(COMM(encoding=Encoding.UTF16, lang='eng', desc='', text=[text]))
         else:

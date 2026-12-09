@@ -413,17 +413,27 @@ class FileModel(QAbstractTableModel):
                 changed.add(self._row_by_key[key])
         self.notify_preview_rows(changed, len(self.columns) - 1, WAVE_ROLE)
 
-    def notify_preview_rows(self, changed, column, role):
+    def notify_preview_rows(self, changed, column, *roles):
         start = end = None
         for row in sorted(changed):
             if end is not None and row != end + 1:
-                self.dataChanged.emit(self.index(start, 0), self.index(end, column), [role])
+                self.dataChanged.emit(self.index(start, 0), self.index(end, column), list(roles))
                 start = None
             if start is None:
                 start = row
             end = row
         if end is not None:
-            self.dataChanged.emit(self.index(start, 0), self.index(end, column), [role])
+            self.dataChanged.emit(self.index(start, 0), self.index(end, column), list(roles))
+
+    def set_playlist_rows(self, updates):
+        changed = set()
+        for path, values in updates.items():
+            row = self.row_for_path(path)
+            if row >= 0 and any(self.rows[row].get(key) != value for key, value in values.items()):
+                self.rows[row].update(values)
+                changed.add(row)
+        self.notify_preview_rows(changed, len(self.columns) - 1, GROUP_COLOR_ROLE,
+                                 PLAYLIST_COLORS_ROLE, Qt.ItemDataRole.ToolTipRole)
 
     def row_for_path(self, path):
         return self._row_by_path.get(os.path.normcase(str(path)), -1)
@@ -685,7 +695,7 @@ class Waveform(QWidget):
 STYLE = """
 QWidget { color: #e1e8f0; font-family: 'Microsoft YaHei', 'Segoe UI'; font-size: 12px; }
 QMainWindow, QDialog { background: #0d131c; }
-QCheckBox:disabled {color:#627186;}
+QLabel:disabled, QCheckBox:disabled { color: #77869a; }
 QCheckBox::indicator {width:14px;height:14px;border:1px solid #53677f;border-radius:3px;background:#172536;}
 QCheckBox::indicator:checked {background:#71dec0;border-color:#b4f1df;}
 QCheckBox::indicator:disabled {background:#263344;border-color:#394b60;}
@@ -697,8 +707,9 @@ QLabel#section { font-size: 14px; font-weight: 600; }
 QPushButton, QToolButton { background: #253448; border: 1px solid #374b62; border-radius: 6px; padding: 7px 12px; }
 QPushButton:hover, QToolButton:hover { background: #354b60; border-color: #668aa4; }
 QPushButton#primary, QPushButton#monitor:checked { background: #71dec0; color: #102b26; font-weight: 700; border: 1px solid #71dec0; }
-QPushButton:disabled { color: #627186; background: #1d2938; border-color: #2c3c50; }
+QPushButton:disabled, QToolButton:disabled { color: #77869a; background: #1d2938; border-color: #2c3c50; }
 QLineEdit, QComboBox, QSpinBox { background: #101923; border: 1px solid #34465a; border-radius: 6px; padding: 6px; min-height: 20px; }
+QLineEdit:disabled, QComboBox:disabled, QAbstractSpinBox:disabled { color: #77869a; background: #161f2b; border-color: #2a394b; }
 QComboBox QAbstractItemView { background: #1b2939; selection-background-color: #2d4e50; }
 QTableView { background: #131d29; alternate-background-color: #172231; border: none; gridline-color: #29394c; selection-background-color: #284b4b; selection-color: #e8fff9; }
 QTableView::item { border-bottom: 1px solid #202d3f; padding: 3px; }
@@ -707,6 +718,7 @@ QTableCornerButton::section { background: #1d2b3b; border: none; }
 QTabWidget::pane { border: none; }
 QTabBar::tab { background: #182536; color: #9caec1; padding: 8px 20px; border-radius: 5px; margin-right: 4px; }
 QTabBar::tab:selected { background: #294d49; color: #a5f1d8; }
+QTabBar::tab:disabled, QTabBar::tab:selected:disabled { background: #161f2b; color: #77869a; }
 QMenuBar { background: #0d131c; color: #91a3b9; }
 QMenuBar::item:selected, QMenu::item:selected { background: #2d4b52; }
 QMenu { background: #1a2737; border: 1px solid #395065; padding: 5px; }

@@ -2,6 +2,7 @@
 from .i18n import tr
 from .i18n import status_text
 from pathlib import Path
+from html import escape
 import json
 import time
 import threading
@@ -150,6 +151,7 @@ class HistoryDialog(QDialog):
     stop_requested = Signal()
     library_changed = Signal(str)
     delete_requested = Signal(object)
+    usage_requested = Signal()
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -275,7 +277,11 @@ class HistoryDialog(QDialog):
         outer.addWidget(self.status)
         self.storage_bar = StorageBar()
         outer.addWidget(self.storage_bar)
+        self.storage_auto = True
         self.storage_label = QLabel(tr('正在统计备份存储占用…'))
+        self.storage_label.setTextInteractionFlags(Qt.TextInteractionFlag.LinksAccessibleByMouse |
+                                                   Qt.TextInteractionFlag.LinksAccessibleByKeyboard)
+        self.storage_label.linkActivated.connect(lambda _: self.usage_requested.emit())
         self.storage_label.setObjectName("muted")
         self.storage_label.setWordWrap(True)
         outer.addWidget(self.storage_label)
@@ -420,15 +426,23 @@ class HistoryDialog(QDialog):
         self.library.setCurrentIndex(self.library.findData(value))
         self.library.blockSignals(previous)
 
-    def set_storage(self, data):
+    def set_storage(self, data, *, pending=False, failed=False):
         self.storage_bar.values = data or (0, 0, 0)
         self.storage_bar.update()
-        if not data:
-            self.storage_label.setText(tr('无法统计备份存储占用。'))
-            return
-        total = max(sum(data), 1)
-        parts = [tr('{0}（{1}%）', size_text(value), f'{value * 100 / total:.1f}') for value in data]
-        self.storage_label.setText(tr('存储占用 · 本程序备份 {0} · 其他文件 {1} · 可用 {2}', *parts))
+        if data:
+            total = max(sum(data), 1)
+            parts = [tr('{0}（{1}%）', size_text(value), f'{value * 100 / total:.1f}') for value in data]
+            message = tr('存储占用 · 本程序备份 {0} · 其他文件 {1} · 可用 {2}', *parts)
+        elif pending:
+            message = tr('正在统计备份存储占用…')
+        elif failed:
+            message = tr('无法统计备份存储占用。')
+        else:
+            message = tr('存储占用')
+        if not self.storage_auto and not pending:
+            link = '<a style="color:#73d9bc" href="measure">' + escape(tr('点击统计空间')) + '</a>'
+            message = escape(message) + ' · ' + link
+        self.storage_label.setText(message)
 
     def context_menu(self, point):
         index = self.table.indexAt(point)

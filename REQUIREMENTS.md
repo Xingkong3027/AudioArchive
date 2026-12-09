@@ -1,3 +1,7 @@
+# Audio Archive 2.17.0 依赖更新
+
+格式转换使用 SoundFile 0.13.1 与 Windows 版本附带的 libsndfile 1.2.2。内嵌标签与封面由既有 Mutagen 读写。固定版本和许可参见 requirements-lock.txt 与 THIRD_PARTY_NOTICES.md。
+
 # Audio Archive 2.9.0 依赖更新
 
 没有新增第三方依赖。内存 PCM、删除事务、黑名单与编号重排使用现有 miniaudio／mutagen／PySide6 和 Python 标准库；完整列表保留在 requirements.txt。

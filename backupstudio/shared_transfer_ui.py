@@ -6,7 +6,7 @@ from PySide6.QtWidgets import (QCheckBox, QComboBox, QFileDialog, QFormLayout,
 
 from .config import shared_transfer_options
 from .i18n import current_language, tr
-from .metadata_ui import TagOptions
+from .metadata_ui import ConversionOptions, TagOptions
 
 
 class SharedTransferPreferences(QWidget):
@@ -38,6 +38,7 @@ class SharedTransferPreferences(QWidget):
             browse.clicked.connect(self.choose_directory)
             line.addWidget(browse)
             form.addRow(tr('导出目录'), line)
+        self.conversion = ConversionOptions(form, options)
         self.skip = QCheckBox(tr('不再弹出此窗口'))
         self.skip.setChecked(options['skip_dialog'])
         self.skip.setToolTip(tr('可在设置中的共享库复制与导出重新修改。'))
@@ -54,6 +55,7 @@ class SharedTransferPreferences(QWidget):
 
     def options(self):
         return shared_transfer_options(dict(
+            **self.conversion.options(),
             names=self.names.currentData(), source=self.source.currentData(),
             directory='' if self.clipboard else self.directory.text().strip(),
             skip_dialog=self.skip.isChecked(), metadata_enabled=self.tags.enabled.isChecked(),

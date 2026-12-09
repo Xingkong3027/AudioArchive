@@ -7,6 +7,14 @@ from .storage import atomic_json
 FILENAME_MODES = ('date_title', 'date_game_title', 'game_number_title', 'number_title', 'number_game_title')
 
 
+def conversion_options(data):
+    mode = data.get('conversion_mode')
+    target = data.get('target_format')
+    return dict(conversion_mode=mode if mode in ('keep', 'different', 'always') else 'keep',
+                target_format=target if target in ('ogg', 'wav', 'mp3', 'flac') else 'flac',
+                preserve_source_tags=data.get('preserve_source_tags') is not False)
+
+
 def shared_transfer_options(value):
     value = value if isinstance(value, dict) else {}
     fields = value.get('fields', {})
@@ -15,6 +23,7 @@ def shared_transfer_options(value):
     source = value.get('source')
     directory = value.get('directory', '')
     return dict(
+        **conversion_options(value),
         names=names if names in ('display', 'original', 'hash') else 'display',
         source=source if source in ('appearance', 'first', 'last', 'hash') else 'appearance',
         directory=directory if isinstance(directory, str) else '',
@@ -34,6 +43,7 @@ def archive_transfer_options(value, filename_mode, *, clipboard=False):
     common = shared_transfer_options(value)
     mode = value.get('rename_mode')
     return dict(
+        **conversion_options(common),
         directory='' if clipboard else common['directory'],
         skip_dialog=common['skip_dialog'],
         metadata_enabled=common['metadata_enabled'], fields=common['fields'],
@@ -102,6 +112,7 @@ class Settings:
     register_smtc: bool = True
     history_days: int = 7
     history_experiences: int = 30
+    history_storage_auto: bool = True
     residual_enabled: bool = True
     residual_auto: bool = False
     hide_sidecars: bool = False

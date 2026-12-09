@@ -4,6 +4,7 @@ import os
 import sys
 root = Path(SPECPATH)
 import runpy
+from PyInstaller.utils.hooks import collect_dynamic_libs
 version = runpy.run_path(str(root / 'backupstudio' / '__init__.py'))['__version__']
 # Resolve Windows system libraries from Windows itself. Unrelated programs on
 # PATH can ship older ICU/UCRT DLLs that break Qt in the frozen application.
@@ -13,7 +14,7 @@ if os.name == 'nt':
         Path(sys.prefix) / 'Scripts', Path(sys.base_prefix), Path(sys.base_prefix) / 'DLLs',
         windows / 'System32', windows, windows / 'System32' / 'Wbem'))
 a = Analysis([str(root / 'main.py')], pathex=[str(root)],
-    binaries=[], datas=[(str(root / 'assets' / 'app.ico'), 'assets'), (str(root / 'assets' / 'test-tone.ogg'), 'assets'), (str(root / 'assets' / 'test-tone.mp3'), 'assets'), (str(root / 'assets' / 'test-tone.opus'), 'assets')],
+    binaries=collect_dynamic_libs('_soundfile_data'), datas=[(str(root / 'assets' / 'app.ico'), 'assets'), (str(root / 'assets' / 'test-tone.ogg'), 'assets'), (str(root / 'assets' / 'test-tone.mp3'), 'assets'), (str(root / 'assets' / 'test-tone.opus'), 'assets')],
     hiddenimports=['PySide6.support.deprecated', '_cffi_backend', 'numpy', 'miniaudio', 'filetype', 'mutagen.mp3', 'mutagen.wave',
                    'mutagen.flac', 'mutagen.oggvorbis', 'mutagen.oggopus', 'mutagen.mp4'],
     hookspath=[], hooksconfig={}, runtime_hooks=[],

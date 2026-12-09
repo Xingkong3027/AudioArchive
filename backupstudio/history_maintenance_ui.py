@@ -1,7 +1,8 @@
 """History size, deletion and shared-library diagnostic actions."""
 from pathlib import Path
+from threading import Event
 import time
-from PySide6.QtCore import Qt, QThread
+from PySide6.QtCore import Qt, QThread, QTimer
 
 from PySide6.QtWidgets import (QComboBox, QDialog, QDialogButtonBox, QLabel, QMessageBox,
                                QPlainTextEdit, QPushButton, QVBoxLayout)
@@ -49,37 +50,101 @@ class DeleteExperienceDialog(QDialog):
 
 
 class HistoryMaintenanceActions:
-    def request_history_usage(self, dialog, force=False):
+    def init_history_usage(self):
+        self.history_usage_task = None
+        self.history_usage_pending = None
+        self.history_usage_cache = None
+        self.history_usage_allowed = Event()
+        self.history_usage_timer = QTimer(self)
+        self.history_usage_timer.setSingleShot(True)
+        self.history_usage_timer.timeout.connect(self.resume_history_usage)
+
+    def request_history_usage(self, dialog, force=False, *, manual=False):
         root = self.engine.root
-        saved = getattr(self, 'history_usage_cache', None)
-        if not force and saved and saved[0] == root and time.monotonic() - saved[1] < 60:
-            dialog.set_storage(saved[2])
+        saved = self.history_usage_cache
+        cached = saved[2] if saved and saved[0] == root else None
+        dialog.storage_auto = self.settings.history_storage_auto
+        if not manual and not dialog.storage_auto:
+            pending = self.history_usage_pending
+            task = self.history_usage_task
+            manual_pending = pending and pending == (root, True)
+            manual_running = task and task.property('manual') and task.property('root') == str(root)
+            if pending and not pending[1]:
+                self.history_usage_pending = None
+            if task and not manual_running:
+                task.requestInterruption()
+            dialog.set_storage(cached, pending=bool(not cached and (manual_pending or manual_running)))
             return
-        if self.history_usage_task:
-            if force or self.history_usage_task.property('root') != str(root):
-                self.history_usage_next = dialog
-                self.history_usage_task.requestInterruption()
+        if cached and not force and not manual and time.monotonic() - saved[1] < 60:
+            dialog.set_storage(cached)
+            return
+        if manual or dialog.isVisible():
+            task = self.history_usage_task
+            if task and task.property('root') == str(root) and not task.isInterruptionRequested():
+                if manual:
+                    task.setProperty('manual', True)
+            else:
+                if task:
+                    task.requestInterruption()
+                self.history_usage_pending = root, manual or self.history_usage_pending == (root, True)
+            self.defer_history_usage()
+        dialog.set_storage(cached, pending=cached is None)
+
+    def defer_history_usage(self):
+        if self.history_usage_task or self.history_usage_pending:
+            self.history_usage_allowed.clear()
+            self.history_usage_timer.start(240)
+
+    def resume_history_usage(self):
+        if self.close_pending:
+            return
+        if (self.history_task or self.browse_task or self.play_prepare_task or self.wave_task
+                or self.preview_waiting or self.io_task):
+            self.history_usage_timer.start(180)
+            return
+        self.history_usage_allowed.set()
+        if self.history_usage_task or not self.history_usage_pending:
+            return
+        root, manual = self.history_usage_pending
+        self.history_usage_pending = None
+        if root != self.engine.root or not (manual or self.settings.history_storage_auto):
+            return
+        if not any(picker and picker.isVisible() for picker in (self.history_dialog, self.shared_history_dialog)):
             return
         from .app import Task
-        task = self.history_usage_task = Task(lambda stop: storage_usage(root, stop), self)
+
+        def measure(stop):
+            def cancelled():
+                while not self.history_usage_allowed.wait(.05):
+                    if stop():
+                        return True
+                return stop()
+            return storage_usage(root, cancelled)
+
+        task = self.history_usage_task = Task(measure, self)
+        task.operation_label = 'History storage usage'
         task.setProperty('root', str(root))
-        def done(result):
+        task.setProperty('manual', manual)
+
+        def display(result):
             if root != self.engine.root or self.close_pending or task.isInterruptionRequested():
                 return
-            self.history_usage_cache = root, time.monotonic(), result
+            if result is not None:
+                self.history_usage_cache = root, time.monotonic(), result
             for picker in (self.history_dialog, self.shared_history_dialog):
                 if picker:
-                    picker.set_storage(result)
+                    picker.set_storage(result, failed=result is None)
+
         def finished():
             self.history_usage_task = None
             task.deleteLater()
             if self.close_pending:
                 self.try_finish_close()
-            elif getattr(self, 'history_usage_next', None):
-                next_dialog, self.history_usage_next = self.history_usage_next, None
-                self.request_history_usage(next_dialog, True)
-        task.result.connect(done)
-        task.error.connect(lambda _: dialog.set_storage(None) if not task.isInterruptionRequested() else None)
+            elif self.history_usage_pending:
+                self.history_usage_timer.start(0)
+
+        task.result.connect(display)
+        task.error.connect(lambda _: display(None))
         task.finished.connect(finished)
         task.start(QThread.Priority.LowPriority)
 

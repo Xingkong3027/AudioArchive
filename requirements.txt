@@ -2,6 +2,7 @@ PySide6-Essentials>=6.10,<7
 numpy>=2.3,<3
 miniaudio>=1.61,<2
 mutagen>=1.47,<2
+soundfile>=0.13.1,<0.14
 filetype>=1.2,<2
 winrt-runtime==4.2.1; sys_platform == "win32"
 winrt-Windows.Media.Interop==4.0.0; sys_platform == "win32"
