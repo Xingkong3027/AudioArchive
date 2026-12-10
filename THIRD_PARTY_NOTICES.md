@@ -6,13 +6,13 @@ The repository's [MIT License](LICENSE) applies to original Audio Archive materi
 
 ## Windows release
 
-The `v2.17.1` EXE was built with Python 3.14.5 x64 and PyInstaller 6.22.3. It embeds Mutagen and Qt for Python. Treat the GPL-covered combination as a GPLv3 distribution. The MIT permission for the original project code remains available separately. Qt components retain their upstream terms and notices.
+The `v2.17.2` EXE was built with Python 3.14.5 x64 and PyInstaller 6.22.3. It embeds Mutagen and Qt for Python. Treat the GPL-covered combination as a GPLv3 distribution. The MIT permission for the original project code remains available separately. Qt components retain their upstream terms and notices.
 
 | Component in or used to build the Windows bundle | Upstream terms and source |
 | --- | --- |
 | Mutagen 1.48.1 | GPL-2.0-or-later. [Versioned source distribution](https://pypi.org/project/mutagen/1.48.1/#files) · [Upstream documentation](https://mutagen.readthedocs.io/en/latest/) |
-| Qt for Python and Shiboken 6.11.2 | [Community edition terms](https://doc.qt.io/qtforpython-6/commercial/index.html), including LGPLv3 and GPL options. [6.11.2 binding and Shiboken source](https://download.qt.io/official_releases/QtForPython/pyside6/PySide6-6.11.2-src/) |
-| Qt 6.11.2 | [Qt licensing and third-party terms](https://doc.qt.io/qt-6/licensing.html). [Matching module sources](https://download.qt.io/archive/qt/6.11/6.11.2/submodules/) including `qtbase`, `qtsvg`, and `qtimageformats` |
+| Qt for Python and Shiboken 6.12.1 | [Community edition terms](https://doc.qt.io/qtforpython-6/commercial/index.html), including LGPLv3 and GPL options. [6.12.1 binding and Shiboken source](https://download.qt.io/official_releases/QtForPython/pyside6/PySide6-6.12.1-src/) |
+| Qt 6.12.1 | [Qt licensing and third-party terms](https://doc.qt.io/qt-6/licensing.html). [Matching module sources](https://download.qt.io/official_releases/qt/6.12/6.12.1/submodules/) including `qtbase`, `qtsvg`, and `qtimageformats` |
 | NumPy 2.5.3 | BSD-3-Clause and additional bundled notices, including OpenBLAS. [Versioned source distribution](https://pypi.org/project/numpy/2.5.3/#files) |
 | pyminiaudio 1.71 | MIT wrapper with upstream notices for embedded decoders. [Versioned source distribution](https://pypi.org/project/miniaudio/1.71/#files) |
 | SoundFile 0.13.1 and libsndfile 1.2.2 | SoundFile BSD-3-Clause and the Windows wheel’s native libsndfile LGPL-2.1 text. [Versioned SoundFile source and wheels](https://pypi.org/project/soundfile/0.13.1/#files) · [libsndfile 1.2.2 source](https://github.com/libsndfile/libsndfile/releases/tag/1.2.2) |
@@ -28,7 +28,7 @@ See [licenses/](licenses/) for included license texts. The installed packages an
 
 ### Obtain the application source and rebuild
 
-The `v2.17.1` tag points to the [application source used for the EXE](https://github.com/Xingkong3027/AudioArchive/tree/v2.17.1), including `requirements-lock.txt`, `AudioArchive.spec`, test data, and build scripts. GitHub also provides a source ZIP and tarball on the [release page](https://github.com/Xingkong3027/AudioArchive/releases/tag/v2.17.1). Use the versioned upstream source locations above for bundled dependencies.
+The `v2.17.2` tag points to the [application source used for the EXE](https://github.com/Xingkong3027/AudioArchive/tree/v2.17.2), including `requirements-lock.txt`, `AudioArchive.spec`, test data, and build scripts. GitHub also provides a source ZIP and tarball on the [release page](https://github.com/Xingkong3027/AudioArchive/releases/tag/v2.17.2). Use the versioned upstream source locations above for bundled dependencies.
 
 The MIT grant in this repository also covers the original Audio Archive source at that tag. The release's companion notices ZIP provides the license texts and this guide alongside the versioned EXE.
 

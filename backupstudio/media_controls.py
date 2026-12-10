@@ -58,12 +58,16 @@ class MediaControls(QObject):
         self.button_pressed.emit(int(args.button))
 
     def set_artwork(self, pixmap):
+        from .image_io import image_codec_lock
+
         data = QByteArray()
         if pixmap is not None and not pixmap.isNull():
             buffer = QBuffer(data)
             buffer.open(QIODevice.OpenModeFlag.WriteOnly)
-            pixmap.scaled(QSize(192, 192), Qt.AspectRatioMode.KeepAspectRatio,
-                          Qt.TransformationMode.SmoothTransformation).save(buffer, 'PNG')
+            scaled = pixmap.scaled(QSize(192, 192), Qt.AspectRatioMode.KeepAspectRatio,
+                                   Qt.TransformationMode.SmoothTransformation)
+            with image_codec_lock:
+                scaled.save(buffer, 'PNG')
             buffer.close()
         self.artwork = bytes(data)
         self.update()

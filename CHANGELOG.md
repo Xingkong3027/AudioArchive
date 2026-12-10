@@ -1,5 +1,11 @@
 # 2.13.2 · 2026-12-01
 
+## 2.17.2 (2026-12-10)
+
+- Update PySide6 and Shiboken to 6.12.1 to fix a reference-count overflow that could interrupt previews, backups, and history after hours of use.
+- Skip redundant preview waveform repaints when the playback position is unchanged.
+- Prevent concurrent Qt thumbnail decoding and artwork encoding from blocking the interface.
+
 ## 2.17.1 (2026-12-09)
 
 - Dim disabled settings and their labels in the dark theme, including dependent copy, export, and numeric options.

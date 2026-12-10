@@ -1,7 +1,79 @@
 from pathlib import Path
 import json
+import os
+import sys
 import tempfile
 import time
+from contextlib import ExitStack
+from concurrent.futures import ThreadPoolExecutor
+from threading import Event
+from unittest.mock import patch
+
+
+def check_qt_reference_count():
+    from PySide6 import __version__ as pyside_version
+    from PySide6.QtCore import QPoint, qVersion
+    from shiboken6 import __version__ as shiboken_version
+
+    # Older Windows wheels advanced the reference count once per Qt setter
+    # call. The extended run exceeds the roughly 1.07 billion calls needed
+    # to wrap the low 32 bits of an initially healthy CPython 3.14 counter.
+    calls = 1_100_000_000 if os.environ.get("AUDIO_ARCHIVE_STRESS_QT") == "1" else 100_000
+    point = QPoint()
+    set_x = point.setX
+    set_x(0)
+    before = sys.getrefcount(None)
+    for _ in range(calls):
+        set_x(1)
+    after = sys.getrefcount(None)
+    assert before == after, f"Qt changed the None reference count from {before} to {after}"
+    return dict(calls=calls, drift=after - before, python=sys.version.split()[0],
+                qt=qVersion(), pyside=pyside_version, shiboken=shiboken_version)
+
+
+def check_artwork_encoding(window):
+    from PySide6.QtCore import QBuffer, QIODevice
+    from PySide6.QtGui import QImage, QPixmap
+    from .widgets import decode_cover
+
+    image = QImage(256, 256, QImage.Format.Format_RGB32)
+    image.fill(0xff77bbaa)
+    output = QBuffer()
+    output.open(QIODevice.OpenModeFlag.WriteOnly)
+    assert image.save(output, "PNG")
+    payload = bytes(output.data())
+    stop = Event()
+    ready = Event()
+
+    def load_covers():
+        assert not decode_cover(payload).isNull()
+        ready.set()
+        while not stop.is_set():
+            assert not decode_cover(payload).isNull()
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        worker = pool.submit(load_covers)
+        try:
+            assert ready.wait(5)
+            pixmap = QPixmap.fromImage(image)
+            for _ in range(60):
+                window.media_controls.set_artwork(pixmap)
+                assert window.media_controls.artwork.startswith(b"\x89PNG")
+        finally:
+            stop.set()
+        worker.result(timeout=5)
+
+
+def guard_test_image_writers(stack):
+    # The self-test also captures screenshots while thumbnail workers run.
+    from PySide6.QtGui import QImage, QPixmap
+    from .image_io import image_codec_lock
+
+    for image_type in (QImage, QPixmap):
+        def save(image, *args, native_save=image_type.save, **kwargs):
+            with image_codec_lock:
+                return native_save(image, *args, **kwargs)
+        stack.enter_context(patch.object(image_type, "save", save))
 
 
 def run_smoke(app, report):
@@ -20,6 +92,7 @@ def run_smoke(app, report):
     result = {"ok": False}
     window = None
     audio = None
+    writers = ExitStack()
     def wait(predicate, seconds=15):
         end = time.monotonic() + seconds
         while time.monotonic() < end:
@@ -29,10 +102,13 @@ def run_smoke(app, report):
             time.sleep(.01)
         assert predicate(), "Timed out waiting for operation"
     try:
+        qt_runtime = check_qt_reference_count()
         with tempfile.TemporaryDirectory(prefix="archive-test-") as directory:
             root = Path(directory)
             settings = create_demo(root / "data", artwork=True)
             window = MainWindow(root / "profile", settings, autostart=False)
+            check_artwork_encoding(window)
+            guard_test_image_writers(writers)
             window.engine.stable_seconds = 0
             window.show()
             for _ in range(5):
@@ -110,6 +186,12 @@ def run_smoke(app, report):
             assert len(seeks) == 1 and seeks[0] > duration * .6
             window.wave.set_position(0)
             assert window.wave.position > duration * .6
+            # The 50 ms player poll should redraw only when progress moves.
+            with patch.object(window.wave, "update") as redraw:
+                window.wave.set_position(window.wave.position)
+                redraw.assert_not_called()
+                window.wave.set_position(duration * .8)
+                redraw.assert_called_once_with()
             report = Path(report)
             report.parent.mkdir(parents=True, exist_ok=True)
             for width, height, label in ((1100, 760, "default"), (820, 600, "compact")):
@@ -208,7 +290,10 @@ def run_smoke(app, report):
             from .playback_speed_checks import check_playback_speed
             list_checks += check_playback_speed(app, wait, root)
             result = {"ok": True, "checks": ["background backup", "byte-preserving JSON index", "file URL clipboard", "embedded cover thumbnails", "waveform cache", "miniaudio null-device playback", "pause/resume", "seek while paused and playing", "waveform release behavior", "search", "820x600 layout", "adaptive panels", "pause/resume session boundary"] + list_checks, "elapsed_seconds": round(time.perf_counter() - started, 3)}
-            import os
+            result["qt_runtime"] = qt_runtime
+            result["checks"] += ["Qt setters keep the None reference count stable",
+                                 "stationary preview does not redraw the waveform",
+                                 "thumbnail decoding and system media artwork encoding can overlap safely"]
             if os.environ.get("AUDIO_ARCHIVE_CHECK_NETWORK") == "1":
                 from .experience_checks import check_live_api
                 result["live_api"] = check_live_api(wait)
@@ -220,6 +305,7 @@ def run_smoke(app, report):
         import traceback
         result = {"ok": False, "error": str(exc), "traceback": traceback.format_exc()}
     finally:
+        writers.close()
         if audio:
             audio.close()
         if window:

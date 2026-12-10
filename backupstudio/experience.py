@@ -47,25 +47,29 @@ def atomic_bytes(path, data):
 
 
 def image_assets(raw):
+    from .image_io import image_codec_lock
     from PySide6.QtCore import QBuffer, QByteArray, QIODevice, Qt
     from PySide6.QtGui import QImage, QImageReader
     buffer = QBuffer()
     buffer.setData(raw)
     buffer.open(QIODevice.OpenModeFlag.ReadOnly)
     reader = QImageReader(buffer)
-    size = reader.size()
-    if not size.isValid() or size.width() != size.height() or size.width() > 2048:
-        raise ValueError(tr('服务器未返回有效的方形体验图标'))
-    image = reader.read()
+    with image_codec_lock:
+        size = reader.size()
+        if not size.isValid() or size.width() != size.height() or size.width() > 2048:
+            raise ValueError(tr('服务器未返回有效的方形体验图标'))
+        image = reader.read()
     if image.isNull():
         raise ValueError(tr('体验图标无法解码'))
     def png(size):
         data = QByteArray()
         output = QBuffer(data)
         output.open(QIODevice.OpenModeFlag.WriteOnly)
-        if not image.scaled(size, size, Qt.AspectRatioMode.KeepAspectRatio,
-                            Qt.TransformationMode.SmoothTransformation).save(output, "PNG"):
-            raise ValueError(tr('无法生成文件夹图标'))
+        scaled = image.scaled(size, size, Qt.AspectRatioMode.KeepAspectRatio,
+                              Qt.TransformationMode.SmoothTransformation)
+        with image_codec_lock:
+            if not scaled.save(output, "PNG"):
+                raise ValueError(tr('无法生成文件夹图标'))
         return bytes(data)
     sizes = (16, 24, 32, 48, 64, 128, 256)
     frames = [png(size) for size in sizes]

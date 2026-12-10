@@ -1,6 +1,7 @@
 from __future__ import annotations
 from .i18n import tr
 from .groups_ui import UNASSIGNED_PLAYLIST
+from .image_io import image_codec_lock
 import math
 import os
 import re
@@ -257,10 +258,11 @@ def decode_cover(data, pixels=84):
     buffer.open(QIODevice.OpenModeFlag.ReadOnly)
     reader = QImageReader(buffer)
     reader.setAutoTransform(True)
-    size = reader.size()
-    if size.isValid():
-        reader.setScaledSize(size.scaled(QSize(pixels, pixels), Qt.AspectRatioMode.KeepAspectRatio))
-    return reader.read()
+    with image_codec_lock:
+        size = reader.size()
+        if size.isValid():
+            reader.setScaledSize(size.scaled(QSize(pixels, pixels), Qt.AspectRatioMode.KeepAspectRatio))
+        return reader.read()
 
 
 def record_date(row):
@@ -626,8 +628,9 @@ class Waveform(QWidget):
             if time.monotonic() < deadline and abs(target - position) > .25:
                 return
             self.awaiting_seek = None
-        self.position = position
-        self.update()
+        if position != self.position:
+            self.position = position
+            self.update()
 
     def x_to_time(self, x):
         return min(1, max(0, (x - 8) / max(1, self.width() - 16))) * self.duration

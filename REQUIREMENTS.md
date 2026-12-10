@@ -1,3 +1,7 @@
+# Audio Archive 2.17.2 依赖更新
+
+Windows 版使用 PySide6-Essentials 与 Shiboken 6.12.1，修复长时间使用后 Qt 调用造成的 Python `None` 引用计数溢出。
+
 # Audio Archive 2.17.0 依赖更新
 
 格式转换使用 SoundFile 0.13.1 与 Windows 版本附带的 libsndfile 1.2.2。内嵌标签与封面由既有 Mutagen 读写。固定版本和许可参见 requirements-lock.txt 与 THIRD_PARTY_NOTICES.md。
